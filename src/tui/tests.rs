@@ -1497,6 +1497,7 @@ fn sample_build_event(
         key_hash_hits: 0,
         key_hash_misses: 0,
         key_hash_bytes: 0,
+        key_index_ms: 0,
         lookup_ms: 0,
         restore_ms: 0,
         store_ms: 0,

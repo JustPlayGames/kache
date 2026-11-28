@@ -143,6 +143,7 @@ fn completion_child() {
             cache_hits: 3,
             cache_misses: 5,
             bytes_hashed: 73,
+            index_ms: 0,
         },
         29,
         Some(&fixture.store),

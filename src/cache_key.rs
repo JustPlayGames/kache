@@ -10414,13 +10414,29 @@ pub struct FileHashStats {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub bytes_hashed: u64,
+    /// Milliseconds the hasher's thread held index connections since the
+    /// hasher was made ([`index_held_ns`]): memo and prediction reads and
+    /// writes, their lock waits, a pooled store's wait for a connection.
+    pub index_ms: u64,
 }
 
-#[derive(Default)]
 struct FileHashStatsCells {
     cache_hits: Cell<u64>,
     cache_misses: Cell<u64>,
     bytes_hashed: Cell<u64>,
+    /// This thread's [`index_held_ns`] when the hasher was made.
+    index_ns_at_start: u64,
+}
+
+impl Default for FileHashStatsCells {
+    fn default() -> Self {
+        Self {
+            cache_hits: Cell::default(),
+            cache_misses: Cell::default(),
+            bytes_hashed: Cell::default(),
+            index_ns_at_start: index_held_ns(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11120,6 +11136,7 @@ impl<'db> FileHasher<'db> {
             cache_hits: self.stats.cache_hits.get(),
             cache_misses: self.stats.cache_misses.get(),
             bytes_hashed: self.stats.bytes_hashed.get(),
+            index_ms: index_held_ns().saturating_sub(self.stats.index_ns_at_start) / 1_000_000,
         }
     }
 

@@ -22,6 +22,7 @@ fn report_preserves_phase_metrics() {
             cache_hits: 3,
             cache_misses: 5,
             bytes_hashed: 73,
+            index_ms: 37,
         },
         lookup_ms: 23,
         restore_ms: 19,
@@ -44,6 +45,7 @@ fn report_preserves_phase_metrics() {
     assert_eq!(event.key_hash_hits, 3);
     assert_eq!(event.key_hash_misses, 5);
     assert_eq!(event.key_hash_bytes, 73);
+    assert_eq!(event.key_index_ms, 37);
     assert_eq!(event.lookup_ms, 23);
     assert_eq!(event.restore_ms, 19);
     assert_eq!(event.store_ms, 0);

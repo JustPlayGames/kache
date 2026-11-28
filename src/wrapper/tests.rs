@@ -3202,11 +3202,13 @@ fn key_measurements_include_extra_input_time_stats_and_races() {
         cache_hits: 11,
         cache_misses: 13,
         bytes_hashed: 17,
+        index_ms: 3,
     };
     let extra = FileHashStats {
         cache_hits: 2,
         cache_misses: 3,
         bytes_hashed: 5,
+        index_ms: 4,
     };
 
     let (key_ms, combined, too_new) = combine_key_measurements(19, 7, local, extra, false, true);
@@ -3214,6 +3216,7 @@ fn key_measurements_include_extra_input_time_stats_and_races() {
     assert_eq!(combined.cache_hits, 13);
     assert_eq!(combined.cache_misses, 16);
     assert_eq!(combined.bytes_hashed, 22);
+    assert_eq!(combined.index_ms, 7);
     assert!(too_new, "an extra input race must propagate");
 
     assert!(combine_key_measurements(0, 0, local, extra, true, false).2);
@@ -10244,6 +10247,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
         cache_hits: 4,
         cache_misses: 5,
         bytes_hashed: 6,
+        index_ms: 0,
     };
 
     log_event(

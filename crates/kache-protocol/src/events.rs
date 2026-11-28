@@ -149,6 +149,12 @@ pub struct BuildEvent {
     /// File bytes read and hashed during key computation.
     #[serde(default)]
     pub key_hash_bytes: u64,
+    /// Of `key_ms`, the time the key's thread held index connections
+    /// (memo and prediction reads and writes, their lock waits, a pooled
+    /// store's wait for a connection; ms). No schema bump: older events read
+    /// as 0.
+    #[serde(default)]
+    pub key_index_ms: u64,
     /// Store lookup time — SQLite query + meta read (ms).
     #[serde(default)]
     pub lookup_ms: u64,
@@ -671,6 +677,7 @@ impl BuildEvent {
             key_hash_hits: 0,
             key_hash_misses: 0,
             key_hash_bytes: 0,
+            key_index_ms: 0,
             lookup_ms: 0,
             restore_ms: 0,
             store_ms: 0,

@@ -213,7 +213,14 @@ pub trait IndexSource {
 }
 
 /// A [`FileHashCache`]'s connection, for as long as one statement needs it.
-pub enum IndexRef<'a> {
+/// The time from asking for it (a pooled store's wait included) to letting it
+/// go counts toward this thread's [`index_held_ns`].
+pub struct IndexRef<'a> {
+    conn: IndexConn<'a>,
+    since: Instant,
+}
+
+enum IndexConn<'a> {
     Plain(&'a Connection),
     Lent(crate::index_pool::IndexGuard<'a>),
 }
@@ -222,11 +229,30 @@ impl std::ops::Deref for IndexRef<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        match self {
-            Self::Plain(db) => db,
-            Self::Lent(db) => db,
+        match &self.conn {
+            IndexConn::Plain(db) => db,
+            IndexConn::Lent(db) => db,
         }
     }
+}
+
+impl Drop for IndexRef<'_> {
+    fn drop(&mut self) {
+        let held = u64::try_from(self.since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        INDEX_HELD_NS.with(|total| total.set(total.get().saturating_add(held)));
+    }
+}
+
+thread_local! {
+    static INDEX_HELD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Nanoseconds this thread has held connections from [`FileHashCache::db`]
+/// so far (asking for one included): its statements on the index, waits for
+/// the index's locks and for a pooled connection. Only differences mean
+/// anything; a key's share is the difference across its computation.
+pub fn index_held_ns() -> u64 {
+    INDEX_HELD_NS.with(std::cell::Cell::get)
 }
 
 pub enum FileHashCache<'db> {
@@ -294,12 +320,14 @@ impl<'db> FileHashCache<'db> {
     }
 
     pub fn db(&self) -> IndexRef<'_> {
-        match self {
-            Self::Borrowed(db) | Self::Compressing(db) => IndexRef::Plain(db),
-            Self::Store(store, _) => IndexRef::Lent(store.index()),
+        let since = Instant::now();
+        let conn = match self {
+            Self::Borrowed(db) | Self::Compressing(db) => IndexConn::Plain(db),
+            Self::Store(store, _) => IndexConn::Lent(store.index()),
             #[cfg(any(test, feature = "test-support"))]
-            Self::Owned(db) => IndexRef::Plain(db),
-        }
+            Self::Owned(db) => IndexConn::Plain(db),
+        };
+        IndexRef { conn, since }
     }
 
     /// The memoised hash for `fingerprint`: a row whose whole stamp matches,
@@ -2246,6 +2274,31 @@ mod tests {
             inode: 7,
             refs_id: None,
         }
+    }
+
+    /// A key's index time (the events' `key_index_ms`) must include waits
+    /// for the index's write lock, the part a busy daemon adds.
+    #[test]
+    fn index_held_time_counts_a_wait_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let cache = FileHashCache::open(&path).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let before = index_held_ns();
+        let put = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                holder.execute_batch("COMMIT").unwrap();
+            });
+            cache.put(&stamp("/src/lib.rs", 5, 10), "h")
+        });
+        put.unwrap();
+        let held = Duration::from_nanos(index_held_ns() - before);
+        assert!(
+            held >= Duration::from_millis(100),
+            "the put waited ~150 ms for the lock, counted {held:?}"
+        );
     }
 
     #[test]

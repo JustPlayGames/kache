@@ -8641,6 +8641,7 @@ fn combine_key_measurements(
             cache_hits: key_hash_stats.cache_hits + extra_inputs_hash_stats.cache_hits,
             cache_misses: key_hash_stats.cache_misses + extra_inputs_hash_stats.cache_misses,
             bytes_hashed: key_hash_stats.bytes_hashed + extra_inputs_hash_stats.bytes_hashed,
+            index_ms: key_hash_stats.index_ms + extra_inputs_hash_stats.index_ms,
         },
         key_too_new || extra_inputs_too_new,
     )
@@ -11589,6 +11590,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         key_hash_hits: key_hash_stats.cache_hits,
         key_hash_misses: key_hash_stats.cache_misses,
         key_hash_bytes: key_hash_stats.bytes_hashed,
+        key_index_ms: key_hash_stats.index_ms,
         lookup_ms,
         restore_ms,
         store_ms,
