@@ -113,7 +113,7 @@ pub(crate) fn cargo_pid() -> Option<u32> {
 
 /// The parent of `pid`, from field 4 of `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
-fn parent_of(pid: u32) -> Option<u32> {
+pub(crate) fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parent_from_stat(&stat)
 }

@@ -11289,6 +11289,7 @@ fn handle_seed_target(config: &Config, req: &SeedTargetRequest) -> Response {
         target_dir: PathBuf::from(&req.target_dir),
         workspace_root: PathBuf::from(&req.workspace_root),
         cargo_home: None,
+        named: None,
     };
     let workspace_units = crate::target_seed::workspace_units_wanted(
         std::env::var_os(crate::target_seed::WORKSPACE_UNITS_ENV).as_deref(),
@@ -11377,6 +11378,21 @@ pub(crate) fn seed_new_target(
             donor.display(),
             started.elapsed().as_millis()
         );
+        if let (Some(named), Some(packages)) = (&seeded.named, &target.named) {
+            let mut names: Vec<&str> = packages.iter().map(String::as_str).take(3).collect();
+            if packages.len() > names.len() {
+                names.push("...");
+            }
+            line.push_str(&format!(
+                ", {} of {} units {} uses",
+                named.used,
+                named.held,
+                names.join(" ")
+            ));
+            if let Some(read) = named.read {
+                line.push_str(&format!(" (read in {} ms)", read.as_millis()));
+            }
+        }
         if seeded.left > 0 {
             line.push_str(&format!(", {} left at the deadline", seeded.left));
         }

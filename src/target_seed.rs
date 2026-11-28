@@ -65,6 +65,7 @@
 //! the build uses, and `debug` is the one `build`, `check`, `test` and
 //! `clippy` share.
 
+mod named;
 mod placement;
 mod relocation;
 mod workspace;
@@ -274,6 +275,10 @@ pub(crate) struct NewTarget {
     /// given it (not resolved through links): see [`CARGO_HOME_RECORD`].
     /// `None` when unknown, and then any donor's home will do.
     pub(crate) cargo_home: Option<PathBuf>,
+    /// The packages the build names on its command line: their units and
+    /// what those use are all it is given ([`UnitGraph::reach`]). `None`
+    /// when it names none, or none this reads for certain ([`named`]).
+    pub(crate) named: Option<BTreeSet<String>>,
 }
 
 /// The target directory a probe in `cwd` is for, when it is one this can
@@ -299,6 +304,7 @@ pub(crate) fn new_target(
         target_dir,
         workspace_root,
         cargo_home: None,
+        named: None,
     })
 }
 
@@ -943,7 +949,7 @@ const OUTPUT_DIRS: [&str; 2] = ["deps", "examples"];
 /// one in the new target ([`copy_unit`]).
 ///
 /// Indexed from `deps/` alone, an example's check was no root of a check's
-/// demand ([`check_demand`]), whose outputs it could not find, and a copy
+/// demand ([`UnitGraph::check_demand`]), whose outputs it could not find, and a copy
 /// of its fingerprint without them would have been rebuilt anyway: in a new
 /// checkout of a 600-crate workspace, the 43 examples were the only units a
 /// workspace clippy still compiled.
@@ -1822,7 +1828,7 @@ const INVOCATION_STAMP: &str = "invoked.timestamp";
 /// outputs (cargo-util's `set_invocation_time`). Its freshness check never
 /// reads one, and kache reads only the stamp of the unit it is compiling
 /// (`cargo_check_redate_ns`), which Cargo has written by then, and leaves
-/// stamps out when it reads a donor's fingerprints ([`check_demand`]). A
+/// stamps out when it reads a donor's fingerprints ([`UnitGraph::check_demand`]). A
 /// seeded stamp is never read, so a seeding leaves it out: one file a unit
 /// fewer to create, write, date and give a block of the disk (ext4 spends
 /// about as long allocating it as a `mkdir`): 2,188 of the 13,032 files a
@@ -2179,6 +2185,18 @@ impl Progress {
     }
 }
 
+/// What a build that names its packages was given of a donor's units.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NamedSeed {
+    /// The units its packages use.
+    pub(crate) used: usize,
+    /// Every unit the donor held for it.
+    pub(crate) held: usize,
+    /// How long the donor's fingerprints took to read; `None` when the
+    /// ranking of a check's donors had read them.
+    pub(crate) read: Option<Duration>,
+}
+
 /// What a seeding did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Seeded {
@@ -2186,6 +2204,9 @@ pub(crate) struct Seeded {
     pub(crate) donor: Option<PathBuf>,
     /// The donor's units the deadline left untried ([`SeedDeadline`]).
     pub(crate) left: usize,
+    /// For a build that names its packages ([`NewTarget::named`]): what
+    /// it was given of the donor's units.
+    pub(crate) named: Option<NamedSeed>,
     /// Files given as hard links rather than copies ([`shares_inode`]).
     pub(crate) linked: usize,
     /// Files large enough for the hash memo, for [`PlacedFile::memo_rows`].
@@ -2339,7 +2360,7 @@ pub(crate) fn seed(
 }
 
 /// [`seed`], and for a build that only checks (`check_lane`), only the units
-/// a check of the donor's workspace used ([`check_demand`]). Without such a
+/// a check of the donor's workspace used ([`UnitGraph::check_demand`]). Without such a
 /// record in the donor, every unit, as [`seed`]. `recorded` reads the
 /// store's memo rows for the donor's artifacts ([`artifacts_stored`]).
 /// `workspace_units` is the build's choice ([`workspace_units_for`]).
@@ -2388,7 +2409,7 @@ pub(crate) fn seed_for_lane(
     let checked = mode == WorkspaceUnits::Checked;
     let sticky = sibling_donors(target, donors);
     let mut sticky_tried = false;
-    for (tried, (donor, layout, read)) in ranked_donors(
+    for (tried, (donor, layout, read_for_rank)) in ranked_donors(
         target,
         rustc_version,
         donors,
@@ -2439,20 +2460,35 @@ pub(crate) fn seed_for_lane(
         };
         // A check's donor ranked first was read whole by the ranking: its
         // outputs, units and demand are not read a second time.
-        let (deps, mut units, demand) = match (layout, read) {
+        let mut read = None;
+        let (deps, mut units, demand, graph) = match (layout, read_for_rank) {
             (Layout::Shared, Some(read)) => {
                 let mut held = read.held;
                 held.retain(|unit| packages.contains(&unit.package));
-                (read.deps, in_build_order(&from, layout, held), read.demand)
+                let order = in_build_order(&from, layout, held);
+                (read.deps, order, read.demand, read.graph)
             }
             (Layout::Shared, None) => {
                 let deps = outputs_by_hash(&from);
-                let demand = check_lane
-                    .then(|| check_demand(&from, &registry, &deps, copy_threads(), deadline.limit))
+                // A check reads them for its demand till the limit; a build
+                // that names its packages only till the deadline, and then is
+                // given every unit.
+                let until = if check_lane {
+                    deadline.limit
+                } else {
+                    deadline.soft
+                };
+                let reading = Instant::now();
+                let graph = (check_lane || target.named.is_some())
+                    .then(|| UnitGraph::read(&from, copy_threads(), until))
                     .flatten();
-                (deps, units(&from, layout, packages), demand)
+                read = graph.is_some().then(|| reading.elapsed());
+                let demand = check_lane
+                    .then(|| graph.as_ref()?.check_demand(&registry, &deps))
+                    .flatten();
+                (deps, units(&from, layout, packages), demand, graph)
             }
-            (Layout::PerUnit, _) => (HashMap::new(), units(&from, layout, packages), None),
+            (Layout::PerUnit, _) => (HashMap::new(), units(&from, layout, packages), None, None),
         };
         if let Some(demand) = demand {
             let all = units.len();
@@ -2462,6 +2498,19 @@ pub(crate) fn seed_for_lane(
                 units.len()
             );
         }
+        let named = match (&target.named, &graph) {
+            (Some(named), Some(graph)) => {
+                let used = graph.reach(|package, _| named.contains(package));
+                let held = units.len();
+                units.retain(|unit| used.contains(&format!("{}-{}", unit.package, unit.hash)));
+                Some(NamedSeed {
+                    used: units.len(),
+                    held,
+                    read,
+                })
+            }
+            _ => None,
+        };
         let build_dirs = BuildDirs::of(&from, layout);
         let present = Present::of(&to, layout);
         let limit = deadline.limit;
@@ -2623,6 +2672,7 @@ pub(crate) fn seed_for_lane(
                 units: copied,
                 donor: Some(donor.workspace_root.clone()),
                 left: units.len().saturating_sub(next.into_inner()),
+                named,
                 linked: files.linked.into_inner(),
                 placed: files.placed.into_inner().unwrap_or_default(),
                 sibling,
@@ -2847,7 +2897,7 @@ fn rank_by_units<'a>(
 
 /// The units of `packages` in a donor's shared-layout `profile` a check
 /// build is given ([`seed_for_lane`]): those a check of the donor's
-/// workspace used ([`check_demand`]). A donor without a checked workspace
+/// workspace used ([`UnitGraph::check_demand`]). A donor without a checked workspace
 /// unit gives every unit, but a check uses only those it compiled itself,
 /// which are metadata alone; only they count.
 ///
@@ -2866,7 +2916,7 @@ fn check_units(
 
 /// What ranking reads of a shared-layout donor for a check: its outputs by
 /// unit hash ([`outputs_by_hash`]), its units of the packages asked for, and
-/// what its workspace check used ([`check_demand`]). The donor ranked first
+/// what its workspace check used ([`UnitGraph::check_demand`]). The donor ranked first
 /// is seeded from the same read, taken moments before: every file a unit's
 /// copy takes is still read under the donor's lock, and a unit Cargo builds
 /// meanwhile is left to the wrapper. Read a second time, the 2,188
@@ -2876,10 +2926,13 @@ struct CheckRead {
     deps: HashMap<String, Vec<PathBuf>>,
     held: Vec<Unit>,
     demand: Option<std::collections::HashSet<String>>,
+    /// The fingerprints the demand was read from, for a build that names its
+    /// packages ([`NewTarget::named`]).
+    graph: Option<UnitGraph>,
 }
 
 impl CheckRead {
-    /// Its fingerprints read by `threads` until `until` ([`check_demand`]):
+    /// Its fingerprints read by `threads` until `until` ([`UnitGraph::check_demand`]):
     /// a read cut short ranks the donor by its checked units and gives it
     /// every unit, as a donor without a workspace check.
     fn of(
@@ -2891,8 +2944,16 @@ impl CheckRead {
     ) -> Self {
         let deps = outputs_by_hash(profile);
         let held = units_by_name(profile, Layout::Shared, packages);
-        let demand = check_demand(profile, registry, &deps, threads, until);
-        Self { deps, held, demand }
+        let graph = UnitGraph::read(profile, threads, until);
+        let demand = graph
+            .as_ref()
+            .and_then(|graph| graph.check_demand(registry, &deps));
+        Self {
+            deps,
+            held,
+            demand,
+            graph,
+        }
     }
 
     /// How many units a check would be given ([`check_units`]).
@@ -3087,71 +3148,112 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The unit directories (`<package>-<hash>`) a check build of the donor's
-/// workspace reads, from Cargo's own fingerprints in the `profile` directory
-/// of the shared layout: every unit reachable from a workspace unit Cargo
-/// checked (one whose outputs are metadata only) through the `deps` of each
-/// unit's fingerprint. A dependency is named there by its fingerprint hash,
-/// the one the dependency's own hash file holds.
-///
-/// `None` when the donor holds no checked workspace unit, a fingerprint
-/// cannot be read, or not every fingerprint was read by `until`: then
-/// nothing says what a check needs. Only ever a filter on what is copied: a
-/// unit left out is restored by the wrapper when Cargo asks for it, as
-/// without seeding.
-///
-/// Each unit's fingerprints are a listing and two small reads, which a
-/// loaded machine serves from disk one at a time: read in order, the 2,193
-/// units of a workspace clippy's donor took 35-82 s at load 180-200, and
-/// three targets of one checkout ranked past the seeding's limit copied
-/// nothing. `threads` read them side by side ([`reading_threads`]).
-fn check_demand(
-    profile: &Path,
-    registry: &BTreeSet<String>,
-    deps: &HashMap<String, Vec<PathBuf>>,
-    threads: usize,
-    until: Instant,
-) -> Option<std::collections::HashSet<String>> {
-    let units: Vec<(PathBuf, String, String)> = subdirectories(&profile.join(".fingerprint"))
-        .into_iter()
-        .filter_map(|unit| {
+/// What a shared-layout donor's fingerprints say of its units: the
+/// fingerprints of the dependencies each one's `.json` names, and the unit
+/// each fingerprint is of ([`read_fingerprints`]).
+struct UnitGraph {
+    /// Each unit's name (`<package>-<hash>`), package and hash.
+    units: Vec<(String, String, String)>,
+    by_fingerprint: HashMap<String, String>,
+    edges: HashMap<String, Vec<String>>,
+}
+
+impl UnitGraph {
+    /// Every unit's fingerprints in `profile`, read by `threads` until
+    /// `until`; `None` when one cannot be read in time.
+    fn read(profile: &Path, threads: usize, until: Instant) -> Option<Self> {
+        let units: Vec<(PathBuf, String, String)> = subdirectories(&profile.join(".fingerprint"))
+            .into_iter()
+            .filter_map(|unit| {
+                let name = file_name(&unit);
+                let (package, hash) = name.rsplit_once('-')?;
+                let (package, hash) = (package.to_owned(), hash.to_owned());
+                Some((unit, package, hash))
+            })
+            .collect();
+        let read = read_in_parallel(&units, threads, until, |(unit, _, _)| {
+            read_fingerprints(unit)
+        })?;
+        let mut graph = Self {
+            units: Vec::with_capacity(units.len()),
+            by_fingerprint: HashMap::new(),
+            edges: HashMap::new(),
+        };
+        for ((unit, package, hash), (wants, hashes)) in units.into_iter().zip(read) {
             let name = file_name(&unit);
-            let (package, hash) = name.rsplit_once('-')?;
-            let (package, hash) = (package.to_owned(), hash.to_owned());
-            Some((unit, package, hash))
-        })
-        .collect();
-    let read = read_in_parallel(&units, threads, until, |(unit, _, _)| {
-        read_fingerprints(unit)
-    })?;
-    let mut by_fingerprint: HashMap<String, String> = HashMap::new();
-    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-    let mut roots = Vec::new();
-    for ((unit, package, hash), (wants, hashes)) in units.iter().zip(read) {
-        let name = file_name(unit);
-        for fingerprint in hashes {
-            by_fingerprint.insert(fingerprint, name.clone());
+            for fingerprint in hashes {
+                graph.by_fingerprint.insert(fingerprint, name.clone());
+            }
+            graph.edges.insert(name.clone(), wants);
+            graph.units.push((name, package, hash));
         }
-        if !registry.contains(package) && metadata_only(deps, hash) {
-            roots.push(name.clone());
-        }
-        edges.insert(name, wants);
+        Some(graph)
     }
-    if roots.is_empty() {
-        return None;
-    }
-    let mut reached = std::collections::HashSet::new();
-    while let Some(unit) = roots.pop() {
-        if !reached.insert(unit.clone()) {
-            continue;
-        }
-        for fingerprint in edges.get(&unit).into_iter().flatten() {
-            if let Some(dep) = by_fingerprint.get(fingerprint) {
-                roots.push(dep.clone());
+
+    /// The units `is_root` takes (by package and hash), with every unit
+    /// they use, by name.
+    ///
+    /// A build that names its packages ([`NewTarget::named`]) is given these
+    /// of its packages and nothing else, under the same deadline: every
+    /// unit was copied as if the build needed it, and a new checkout's
+    /// first `cargo xtask` (`run --package xtask`) waited for the 4,800 to
+    /// 6,700 units its donors held to use the 495 its package reaches. A
+    /// donor that had run the workspace's tests held 308 test executables,
+    /// 47 GiB that the copy writes byte for byte: a seeding from it took 70
+    /// s, 43 of them waiting on copies of 200-300 MB binaries no build
+    /// asked for, and the follow-up `cargo clippy --workspace
+    /// --all-targets` took 457 s and 160 s after two such seedings against
+    /// 143-145 s after two stopped at 2 s. What a later build needs that this
+    /// left out the wrapper restores from the store, as without seeding.
+    fn reach(&self, is_root: impl Fn(&str, &str) -> bool) -> std::collections::HashSet<String> {
+        let mut todo: Vec<&String> = self
+            .units
+            .iter()
+            .filter(|(_, package, hash)| is_root(package, hash))
+            .map(|(name, _, _)| name)
+            .collect();
+        let mut reached = std::collections::HashSet::new();
+        while let Some(unit) = todo.pop() {
+            if !reached.insert(unit.clone()) {
+                continue;
+            }
+            for fingerprint in self.edges.get(unit).into_iter().flatten() {
+                if let Some(dep) = self.by_fingerprint.get(fingerprint) {
+                    todo.push(dep);
+                }
             }
         }
+        reached
     }
-    Some(reached)
+
+    /// The unit directories (`<package>-<hash>`) a check build of the donor's
+    /// workspace reads, from Cargo's own fingerprints in the profile
+    /// directory of the shared layout: every unit reachable from a workspace
+    /// unit Cargo checked (one whose outputs are metadata only, by `deps`)
+    /// through the `deps` of each unit's fingerprint. A dependency is named
+    /// there by its fingerprint hash, the one the dependency's own hash file
+    /// holds.
+    ///
+    /// `None` when the donor holds no checked workspace unit: then nothing
+    /// says what a check needs (nor when a fingerprint could not be read in
+    /// time, and there is no graph, [`Self::read`]). Only ever a filter on
+    /// what is copied: a unit left out is restored by the wrapper when Cargo
+    /// asks for it, as without seeding.
+    ///
+    /// Each unit's fingerprints are a listing and two small reads, which a
+    /// loaded machine serves from disk one at a time: read in order, the 2,193
+    /// units of a workspace clippy's donor took 35-82 s at load 180-200, and
+    /// three targets of one checkout ranked past the seeding's limit copied
+    /// nothing. [`Self::read`] reads them side by side ([`reading_threads`]).
+    fn check_demand(
+        &self,
+        registry: &BTreeSet<String>,
+        deps: &HashMap<String, Vec<PathBuf>>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let reached =
+            self.reach(|package, hash| !registry.contains(package) && metadata_only(deps, hash));
+        (!reached.is_empty()).then_some(reached)
+    }
 }
 
 /// Threads that read a donor's fingerprints while donors are ranked, shared
@@ -3204,7 +3306,7 @@ fn read_in_parallel<T: Sync, R: Send>(
     Some(read_by.into_iter().map(|(_, value)| value).collect())
 }
 
-/// What a unit's fingerprint directory says for [`check_demand`]: the
+/// What a unit's fingerprint directory says for [`UnitGraph::check_demand`]: the
 /// fingerprints of the dependencies its `.json` names, and the fingerprints
 /// its hash files hold. `None` when one cannot be read.
 fn read_fingerprints(unit: &Path) -> Option<(Vec<String>, Vec<String>)> {
@@ -3267,6 +3369,29 @@ fn parent_cargo_args() -> Option<Vec<String>> {
 /// The command line of the Cargo that runs this wrapper: only read on Linux.
 #[cfg(not(target_os = "linux"))]
 fn parent_cargo_args() -> Option<Vec<String>> {
+    None
+}
+
+/// The command line of the process that started the Cargo that runs this
+/// wrapper (cargo-nextest for its `cargo metadata`), read from `/proc` on
+/// Linux; `None` elsewhere or when it cannot be read.
+#[cfg(target_os = "linux")]
+fn grandparent_args() -> Option<Vec<String>> {
+    let parent = crate::invocation::parent_of(crate::invocation::cargo_pid()?)?;
+    let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).ok()?;
+    Some(
+        cmdline
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+/// The command line of the process that started the Cargo that runs this
+/// wrapper: only read on Linux.
+#[cfg(not(target_os = "linux"))]
+fn grandparent_args() -> Option<Vec<String>> {
     None
 }
 
@@ -3374,6 +3499,14 @@ pub(crate) fn before_probe_for(
         return;
     }
     target.cargo_home = Some(cargo_home.clone());
+    target.named = parent_cargo_args().and_then(|cargo| {
+        if named::runs_metadata(&cargo) {
+            return grandparent_args().and_then(|outer| named::nextest_packages(&outer));
+        }
+        named::named_packages(&cargo, cwd, Some(&cargo_home), &|name| {
+            env.var_os(name).and_then(|value| value.into_string().ok())
+        })
+    });
     let Some(version) = rustc_version_for(args.first().map(String::as_str), env) else {
         return;
     };
@@ -3653,6 +3786,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: workspace_root.join("target"),
             workspace_root,
             cargo_home: None,
+            named: None,
         }
     }
 
@@ -4706,6 +4840,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: root.join("target"),
             workspace_root: root.clone(),
             cargo_home: None,
+            named: None,
         };
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
         assert!(!checkout_has_other_targets(&target, &[]));
@@ -4731,6 +4866,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: root.join("target/clippy"),
             workspace_root: root.clone(),
             cargo_home: None,
+            named: None,
         };
         assert!(!checkout_has_other_targets(&target, &[]));
         std::fs::create_dir_all(root.join("target/integrate-x/debug/.fingerprint")).unwrap();
@@ -4741,6 +4877,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: root.join("target"),
             workspace_root: root.clone(),
             cargo_home: None,
+            named: None,
         };
         assert!(checkout_has_other_targets(&outer, &[]));
     }
@@ -4769,6 +4906,7 @@ source = "git+https://example.com/gitdep#abc"
                 target_dir: donor.workspace_root.join("target/integrate-clippy"),
                 workspace_root: donor.workspace_root.clone(),
                 cargo_home: None,
+                named: None,
             };
             let seeded = seed(
                 &same,
@@ -5505,6 +5643,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: donor.workspace_root.join(name),
             workspace_root: donor.workspace_root.clone(),
             cargo_home: None,
+            named: None,
         }
     }
 
@@ -6961,6 +7100,17 @@ source = "git+https://example.com/gitdep#abc"
         assert_eq!(SEED_DEADLINE, Duration::from_secs(10));
     }
 
+    /// [`UnitGraph::check_demand`] of the fingerprints in `profile`.
+    fn check_demand(
+        profile: &Path,
+        registry: &BTreeSet<String>,
+        deps: &HashMap<String, Vec<PathBuf>>,
+        threads: usize,
+        until: Instant,
+    ) -> Option<std::collections::HashSet<String>> {
+        UnitGraph::read(profile, threads, until)?.check_demand(registry, deps)
+    }
+
     /// One Cargo unit in a shared-layout profile: its fingerprint directory
     /// with a hash file and JSON naming its dependencies by fingerprint, and
     /// its `deps/` outputs.
@@ -7084,6 +7234,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: donor.workspace_root.join("target").join("integrate-clippy"),
             workspace_root: donor.workspace_root.clone(),
             cargo_home: None,
+            named: None,
         };
         let stored = cache_storing(&dir.path().join("cache"), &["x"]);
         let seeded = seed_for_lane(
@@ -7130,6 +7281,54 @@ source = "git+https://example.com/gitdep#abc"
         progress.copied(at(30));
         assert!(progress.takes_more(at(60) - Duration::from_millis(1)));
         assert_eq!(SEED_LIMIT, second(60));
+    }
+
+    /// A build that names its packages is given their units and what they
+    /// use, not the donor's others. A build that names none is given every
+    /// unit.
+    #[test]
+    fn a_build_that_names_its_packages_is_given_what_they_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = |n: u8| format!("{n:016x}");
+        let donor = empty_donor(dir.path(), "d");
+        let profile = donor.target_dir.join(PROFILE);
+        fingerprinted_unit(&profile, "gitdep", &h(1), 11, &[], &["rlib", "rmeta"]);
+        fingerprinted_unit(&profile, "dep", &h(2), 12, &[], &["rlib", "rmeta"]);
+        fingerprinted_unit(&profile, "app", &h(3), 13, &[12], &["rlib", "rmeta"]);
+        let stored = cache_storing(&dir.path().join("cache"), &["x"]);
+        let seed = |name: &str, named: Option<&[&str]>| {
+            let target = NewTarget {
+                target_dir: donor.workspace_root.join("target").join(name),
+                workspace_root: donor.workspace_root.clone(),
+                cargo_home: None,
+                named: named.map(|packages| packages.iter().map(|p| p.to_string()).collect()),
+            };
+            let seeded = seed_for_lane(
+                &target,
+                VERSION,
+                std::slice::from_ref(&donor),
+                &stored,
+                &no_recorded_hashes,
+                SeedDeadline::fixed(later()),
+                false,
+                WorkspaceUnits::Checked,
+            );
+            let deps = target.target_dir.join(PROFILE).join("deps");
+            let held: Vec<bool> = ["gitdep", "dep", "app"]
+                .iter()
+                .zip([h(1), h(2), h(3)])
+                .map(|(package, hash)| deps.join(format!("lib{package}-{hash}.rlib")).exists())
+                .collect();
+            (seeded, held)
+        };
+        let (seeded, held) = seed("named", Some(&["app"]));
+        assert_eq!(held, [false, true, true]);
+        let named = seeded.named.unwrap();
+        assert_eq!((seeded.units, named.used, named.held), (2, 2, 3));
+        assert!(named.read.is_some());
+        let (seeded, held) = seed("unnamed", None);
+        assert_eq!(held, [true, true, true]);
+        assert_eq!((seeded.units, seeded.named), (3, None));
     }
 
     /// A seeding whose deadline passed before the copy began still copies
@@ -7267,6 +7466,7 @@ source = "git+https://example.com/gitdep#abc"
             target_dir: own.target_dir.join("integrate-clippy"),
             workspace_root: own.workspace_root.clone(),
             cargo_home: None,
+            named: None,
         };
         // Used last and before: two other checkouts' donors, one unit each.
         let last = empty_donor(dir.path(), "last");
