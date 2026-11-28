@@ -78,6 +78,7 @@ impl<P: crate::ArtifactPolicy> ArtifactStore<P> {
             "rustc_version",
             None,
             None,
+            None,
             &durable_upload_keys,
             &mut super::HeldByLiveFiles::default(),
             false,

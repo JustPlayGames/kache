@@ -19983,3 +19983,120 @@ fn index_open_probe_lock_child_fixture() {
     };
     std::fs::write(root.join("lock-result"), result).unwrap();
 }
+
+/// kunobi-ninja/kache#594 for a walk with no byte budget up front: a disk
+/// recovery pass removes what the live order gives it, and only then ranks
+/// the shadow for the bytes it removed. Its tombstone carries the shadow's
+/// verdict, the shadow's own pick is recorded as a shadow victim, and the
+/// pass removes exactly what an unshadowed pass removes.
+#[test]
+fn a_disk_recovery_pass_is_shadowed_for_the_bytes_it_removed() {
+    // One removal, then the pass stops: the first call is the pass's own
+    // check before it ranks, the second comes before the first entry.
+    let one_removal = || {
+        let mut calls = 0;
+        move |_: Duration| {
+            calls += 1;
+            calls > 2
+        }
+    };
+
+    let shadowed_dir = tempfile::tempdir().unwrap();
+    let shadowed = store_the_shadow_disagrees_on(shadowed_dir.path());
+    let stats = shadowed.evict_for_disk_pressure(one_removal()).unwrap();
+    assert_eq!(stats.entries_evicted, 1);
+    assert!(!shadowed.contains("fresh_big"), "the live order goes first");
+    assert!(shadowed.contains("warm_small"));
+
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain = store_the_shadow_disagrees_on(plain_dir.path());
+    let mut stop = one_removal();
+    // evict_for_disk_pressure's own first check, which this direct walk skips.
+    assert!(!stop(Duration::ZERO));
+    let plain_stats = plain
+        .evict_with_stop(
+            &crate::eviction::SizePressurePolicy,
+            None,
+            None,
+            HeldProbe::PerEntry,
+            SweepOrigin::Automatic,
+            None,
+            &mut stop,
+            &mut || false,
+            &mut false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(plain_stats.entries_evicted, stats.entries_evicted);
+    assert_eq!(plain.contains("fresh_big"), shadowed.contains("fresh_big"));
+    assert_eq!(plain.contains("warm_small"), shadowed.contains("warm_small"));
+    let verdict: Option<String> = plain
+        .db()
+        .query_row(
+            "SELECT shadow_policy FROM eviction_tombstones WHERE cache_key = 'fresh_big'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(verdict, None, "an unshadowed pass stamps no verdict");
+
+    // For fresh_big's 400 KB the shadow takes warm_small first, then
+    // fresh_big to cover the rest.
+    let (policy, would): (String, i64) = shadowed
+        .db()
+        .query_row(
+            "SELECT shadow_policy, shadow_would_evict FROM eviction_tombstones
+                 WHERE cache_key = 'fresh_big'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(policy, crate::eviction::SHADOW_POLICY);
+    assert_eq!(would, 1);
+    let victims: Vec<(String, String)> = shadowed
+        .db()
+        .prepare("SELECT cache_key, shadow_policy FROM shadow_victims ORDER BY cache_key")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        victims,
+        vec![("warm_small".to_owned(), crate::eviction::SHADOW_POLICY.to_owned())]
+    );
+}
+
+/// A shadow victim the recovery walk never reached is probed after it: one
+/// a live file holds whole would be refused under either policy, so it is
+/// not recorded as the shadow's.
+#[test]
+fn a_recovery_shadow_leaves_out_a_victim_a_live_file_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_the_shadow_disagrees_on(dir.path());
+    let blob: String = store
+        .db()
+        .query_row(
+            "SELECT hash FROM entry_blobs WHERE cache_key = 'warm_small' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored = store.blob_path(&blob);
+    let retainer = dir.path().join("retainer.rlib");
+    std::fs::hard_link(&stored, &retainer).unwrap();
+    let mut calls = 0;
+    store
+        .evict_for_disk_pressure(move |_| {
+            calls += 1;
+            calls > 2
+        })
+        .unwrap();
+    assert!(!store.contains("fresh_big"));
+    let victims: i64 = store
+        .db()
+        .query_row("SELECT COUNT(*) FROM shadow_victims", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(victims, 0, "warm_small is held, so no policy frees it");
+    assert!(retainer.is_file());
+}

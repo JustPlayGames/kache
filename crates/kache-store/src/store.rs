@@ -8757,6 +8757,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         policy: &str,
         stop_at: Option<(u64, u64)>,
         shadow: Option<&ShadowSelection>,
+        late_shadow: Option<&dyn Fn(u64) -> ShadowSelection>,
         durable_upload_keys: &std::collections::HashSet<String>,
         held: &mut HeldByLiveFiles,
         mut probe_held_per_entry: bool,
@@ -8795,11 +8796,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut held_released = 0u64;
         // The shadow's victims are stamped with the sweep's start, so the
         // sweep's own tombstones are never older than them.
-        let swept_at: Option<String> = shadow.and_then(|_| {
-            self.db()
-                .query_row("SELECT datetime('now')", [], |row| row.get(0))
-                .ok()
-        });
+        let swept_at: Option<String> = (shadow.is_some() || late_shadow.is_some())
+            .then(|| {
+                self.db()
+                    .query_row("SELECT datetime('now')", [], |row| row.get(0))
+                    .ok()
+            })
+            .flatten();
+        // A shadow ranked after the walk (`late_shadow`: a disk recovery
+        // pass, whose byte budget is what it removed) stamps its verdict on
+        // the walk's tombstones once it has ranked.
+        let mut late_tombstones: Vec<&crate::eviction::EntryFeatures> = Vec::new();
+        // Entries the walk's own per-entry probe found held whole.
+        let mut refused_late: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
         for key in order {
             if stop(walk_started.elapsed()) {
@@ -8892,6 +8901,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 probed.insert(key.as_str());
                 let found = self.held_by_live_file(key).unwrap_or_default();
                 if found.refused {
+                    refused_late.insert(key.as_str());
                     stats.entries_unreclaimable += 1;
                     stats.bytes_held += found.bytes;
                     current_size = current_size.saturating_sub(found.bytes);
@@ -8945,8 +8955,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     // tombstone lost to a crash costs one observation, not
                     // correctness.
                     if let Some(f) = features {
-                        let verdict = shadow.map(|s| (s.policy, s.victims.contains(key.as_str())));
-                        self.record_tombstone(f, policy, verdict);
+                        if late_shadow.is_some() {
+                            // At the removal, so a build that asks for it
+                            // again meanwhile is counted; the verdict follows.
+                            self.record_tombstone(f, policy, None);
+                            late_tombstones.push(f);
+                        } else {
+                            let verdict =
+                                shadow.map(|s| (s.policy, s.victims.contains(key.as_str())));
+                            self.record_tombstone(f, policy, verdict);
+                        }
                     }
                 }
                 // Pinned by a recent access — a live build may be mid-restore
@@ -8977,7 +8995,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
         stats.evict_write_ms = eviction_writes.as_millis() as u64;
         stats.bytes_held = stats.bytes_held.saturating_sub(held_released);
-        if let (Some(shadow), Some(swept_at)) = (shadow, swept_at) {
+        if let Some(late) = late_shadow {
+            self.record_late_shadow(
+                late,
+                &late_tombstones,
+                policy,
+                swept_at.as_deref(),
+                &evicted,
+                by_key,
+                durable_upload_keys,
+                held,
+                &probed,
+                &refused_late,
+            );
+        } else if let (Some(shadow), Some(swept_at)) = (shadow, swept_at) {
             let kept =
                 shadow_only_victims(shadow, &evicted, by_key, durable_upload_keys, &held.refused);
             self.record_shadow_victims(shadow.policy, &swept_at, &kept);
@@ -9018,6 +9049,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &mut |_| false,
             &mut || false,
             &mut false,
+            false,
         )
     }
 
@@ -9032,6 +9064,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stop: &mut dyn FnMut(Duration) -> bool,
         short_of_space: &mut dyn FnMut() -> bool,
         rank_again: &mut bool,
+        shadow_after_walk: bool,
     ) -> Result<GcStats> {
         let candidates = self.eviction_candidates_for(origin)?;
         let order = policy.select(&candidates);
@@ -9106,6 +9139,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             _ => None,
         };
+        // A walk with no byte budget up front (a disk recovery pass) is
+        // shadowed for the bytes it removed, ranked once it is done so the
+        // ranking never delays a removal on a short disk.
+        let late_rank = |budget: u64| {
+            use crate::eviction::EvictionPolicy as _;
+            let candidate = crate::eviction::SizePressureSparingFreshPolicy {
+                young_hours: self.config.gc_spare_young_hours,
+            };
+            let shadow_order = candidate.select(&candidates);
+            ShadowSelection {
+                policy: candidate.name(),
+                victims: crate::eviction::would_evict_for_budget(
+                    &candidates,
+                    &shadow_order,
+                    budget,
+                ),
+            }
+        };
+        let late_shadow: Option<&dyn Fn(u64) -> ShadowSelection> =
+            (shadow.is_none() && shadow_after_walk).then_some(&late_rank);
         let by_key: std::collections::HashMap<&str, &crate::eviction::EntryFeatures> =
             candidates.iter().map(|e| (e.key.as_str(), e)).collect();
         let durable_upload_keys = self.durable_upload_keys()?;
@@ -9115,6 +9168,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             policy.name(),
             stop_at,
             shadow.as_ref(),
+            late_shadow,
             &durable_upload_keys,
             &mut held,
             held_probe == HeldProbe::PerEntry,
@@ -9342,6 +9396,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 &mut |_| false,
                 &mut short_of_space,
                 &mut rank_again,
+                // A pass on a short disk walks without the up-front probe,
+                // so its shadow ranks after it.
+                true,
             )?;
             stats.add(&pass);
             if !rank_again {
@@ -9376,6 +9433,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &mut stop,
             &mut || false,
             &mut false,
+            true,
         )
     }
 
@@ -9429,6 +9487,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &keys,
             &by_key,
             "stale_schema",
+            None,
             None,
             None,
             &durable_upload_keys,
@@ -9768,6 +9827,108 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if let Err(e) = result {
             tracing::debug!("gc: could not record tombstone: {e}");
         }
+    }
+
+    /// Stamp `shadow`'s verdict on the tombstones a walk recorded without
+    /// one. Best-effort, as [`Self::record_tombstone`].
+    fn stamp_shadow_verdicts(
+        &self,
+        shadow: &ShadowSelection,
+        policy: &str,
+        tombstones: &[&crate::eviction::EntryFeatures],
+    ) {
+        let result = (|| -> rusqlite::Result<()> {
+            let db = self.db();
+            let tx = db.unchecked_transaction()?;
+            {
+                let mut update = tx.prepare(
+                    "UPDATE eviction_tombstones SET shadow_policy = ?2, shadow_would_evict = ?3
+                     WHERE cache_key = ?1 AND policy = ?4 AND shadow_policy IS NULL",
+                )?;
+                for f in tombstones {
+                    update.execute(params![
+                        f.key,
+                        shadow.policy,
+                        shadow.victims.contains(f.key.as_str()),
+                        policy,
+                    ])?;
+                }
+            }
+            tx.commit()
+        })();
+        if let Err(e) = result {
+            tracing::debug!("gc: could not stamp the shadow's verdicts: {e}");
+        }
+    }
+
+    /// The shadow of a walk that had no byte budget up front (a disk recovery
+    /// pass, a size sweep on a short disk): ranked now for the bytes the walk
+    /// removed (by the measure [`crate::eviction::would_evict_for_budget`]
+    /// sums), it stamps the walk's tombstones with its verdict and records
+    /// its own victims the walk left. A victim of the shadow the walk never
+    /// probed is probed now, so one a live file holds whole (removing it
+    /// would be refused under either policy) is not counted as the shadow's.
+    #[allow(clippy::too_many_arguments)]
+    fn record_late_shadow(
+        &self,
+        late: &dyn Fn(u64) -> ShadowSelection,
+        tombstones: &[&crate::eviction::EntryFeatures],
+        policy: &str,
+        swept_at: Option<&str>,
+        evicted: &std::collections::HashSet<&str>,
+        by_key: &std::collections::HashMap<&str, &crate::eviction::EntryFeatures>,
+        durable_upload_keys: &std::collections::HashSet<String>,
+        held: &HeldByLiveFiles,
+        probed: &std::collections::HashSet<&str>,
+        refused_late: &std::collections::HashSet<&str>,
+    ) {
+        if tombstones.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let budget: u64 = tombstones
+            .iter()
+            .map(|f| f.reclaimable_bytes.unwrap_or(f.size).max(0) as u64)
+            .sum();
+        let shadow = late(budget);
+        let agreed = tombstones
+            .iter()
+            .filter(|f| shadow.victims.contains(f.key.as_str()))
+            .count();
+        self.stamp_shadow_verdicts(&shadow, policy, tombstones);
+        let mut refused: std::collections::HashMap<String, u64> = held.refused.clone();
+        refused.extend(refused_late.iter().map(|key| ((*key).to_owned(), 0)));
+        let unprobed: Vec<&str> = shadow
+            .victims
+            .iter()
+            .map(String::as_str)
+            .filter(|key| {
+                !evicted.contains(key) && !probed.contains(key) && !refused.contains_key(*key)
+            })
+            .collect();
+        match self.held_by_live_files(unprobed.iter().copied()) {
+            Ok(found) => refused.extend(found.refused),
+            Err(e) => {
+                // Without it the shadow's own victims cannot be told from
+                // entries no policy could remove: leave them unrecorded.
+                tracing::warn!("gc: probing the shadow's victims failed: {e:#}");
+                return;
+            }
+        }
+        let kept = shadow_only_victims(&shadow, evicted, by_key, durable_upload_keys, &refused);
+        if let Some(swept_at) = swept_at {
+            self.record_shadow_victims(shadow.policy, swept_at, &kept);
+        }
+        tracing::info!(
+            shadow = shadow.policy,
+            evicted = tombstones.len(),
+            budget_bytes = budget,
+            shadow_agreed = agreed,
+            shadow_only = kept.len(),
+            probed_after = unprobed.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "gc: shadow of a walk without a byte budget (#594)"
+        );
     }
 
     /// Record the entries the shadow policy would have evicted in this sweep
