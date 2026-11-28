@@ -18,7 +18,8 @@ const INTERVAL: Duration = Duration::from_secs(300);
 const REMOVAL_CAP: Duration = Duration::from_secs(60);
 /// A pass goes on until free space is this many floors, so one pass buys
 /// room for the builds that filled the disk instead of stopping a byte
-/// above the floor.
+/// above the floor, unless `cache.auto_recover_target_free_bytes` names the
+/// free space to reach ([`goal`]).
 const GOAL_FLOORS: u64 = 3;
 const LAST_CHECK: &str = "disk-recovery.last";
 
@@ -85,18 +86,28 @@ pub(crate) fn low_on_disk_at(config: &Config, path: &Path) -> bool {
         )
 }
 
+/// The free space a pass under `floor` works toward: `target` when it is
+/// set (`0` is unset), never less than the floor, else [`GOAL_FLOORS`]
+/// floors.
+fn goal(floor: u64, target: u64) -> u64 {
+    if target == 0 {
+        floor.saturating_mul(GOAL_FLOORS)
+    } else {
+        target.max(floor)
+    }
+}
+
 /// Whether a pass that has spent `walked` removing entries goes on: under
-/// `cap`, with free space short of [`GOAL_FLOORS`] floors.
+/// `cap`, with free space short of `goal` (see [`goal`]).
 fn keep_recovering(
     floor: u64,
+    goal: u64,
     walked: Duration,
     cap: Duration,
     usage: Option<VolumeUsage>,
 ) -> bool {
     walked < cap
-        && usage.is_some_and(|usage| {
-            floor <= usage.total && usage.free < floor.saturating_mul(GOAL_FLOORS)
-        })
+        && usage.is_some_and(|usage| floor <= usage.total && usage.free < goal)
 }
 
 /// Cheap check shared by wrappers and collectors. An unreadable timestamp
@@ -157,9 +168,14 @@ fn recover_with(
         unrecorded().insert(config.cache_dir.clone(), now);
     }
     let started = Instant::now();
+    let goal = goal(
+        config.auto_recover_min_free_bytes,
+        config.auto_recover_target_free_bytes,
+    );
     let mut stats = store.evict_for_disk_pressure(|walked| {
         !keep_recovering(
             config.auto_recover_min_free_bytes,
+            goal,
             walked,
             cap,
             kache_fs::volume_usage(&config.cache_dir),
@@ -264,15 +280,30 @@ mod tests {
         let minute = Duration::from_secs(60);
         let just_under = Duration::from_millis(59_999);
         // Back over the floor is not enough: the pass goes on to 3 floors.
-        assert!(keep_recovering(10, Duration::ZERO, minute, free(9)));
-        assert!(keep_recovering(10, just_under, minute, free(10)));
-        assert!(keep_recovering(10, just_under, minute, free(29)));
-        assert!(!keep_recovering(10, Duration::ZERO, minute, free(30)));
-        assert!(!keep_recovering(10, minute, minute, free(9)));
-        assert!(!keep_recovering(10, Duration::ZERO, minute, None));
+        let three = goal(10, 0);
+        assert_eq!(three, 30);
+        assert!(keep_recovering(10, three, Duration::ZERO, minute, free(9)));
+        assert!(keep_recovering(10, three, just_under, minute, free(10)));
+        assert!(keep_recovering(10, three, just_under, minute, free(29)));
+        assert!(!keep_recovering(10, three, Duration::ZERO, minute, free(30)));
+        assert!(!keep_recovering(10, three, minute, minute, free(9)));
+        assert!(!keep_recovering(10, three, Duration::ZERO, minute, None));
         // A floor larger than the volume is no floor.
-        assert!(!keep_recovering(101, Duration::ZERO, minute, free(9)));
-        assert!(keep_recovering(100, Duration::ZERO, minute, free(9)));
+        assert!(!keep_recovering(101, goal(101, 0), Duration::ZERO, minute, free(9)));
+        assert!(keep_recovering(100, goal(100, 0), Duration::ZERO, minute, free(9)));
+    }
+
+    #[test]
+    fn a_set_target_replaces_three_floors_but_never_goes_under_the_floor() {
+        assert_eq!(goal(10, 15), 15);
+        assert_eq!(goal(10, 50), 50);
+        // Under the floor, the pass still ends back over it.
+        assert_eq!(goal(10, 4), 10);
+        assert_eq!(goal(0, 0), 0);
+        let free = |free| Some(VolumeUsage { total: 100, free });
+        let minute = Duration::from_secs(60);
+        assert!(keep_recovering(10, goal(10, 15), Duration::ZERO, minute, free(14)));
+        assert!(!keep_recovering(10, goal(10, 15), Duration::ZERO, minute, free(15)));
     }
 
     #[test]

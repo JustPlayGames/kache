@@ -697,6 +697,13 @@ pub struct Config {
     /// `KACHE_AUTO_RECOVER_MIN_FREE_BYTES` or `[cache]
     /// auto_recover_min_free_bytes`.
     pub auto_recover_min_free_bytes: u64,
+    /// Free bytes a recovery pass under [`Config::auto_recover_min_free_bytes`]
+    /// works toward before it stops (it also stops after a minute of
+    /// removals). `0`, the default, means three floors. A value under the
+    /// floor counts as the floor. Set via
+    /// `KACHE_AUTO_RECOVER_TARGET_FREE_BYTES` or `[cache]
+    /// auto_recover_target_free_bytes`.
+    pub auto_recover_target_free_bytes: u64,
     /// Let free-space recovery also remove idle target directories, not only
     /// cache entries. Off by default: it deletes build output in worktrees,
     /// some of which no build through Kache has used. Set via
@@ -1164,6 +1171,9 @@ pub struct CacheFileConfig {
     /// See [`Config::auto_recover_min_free_bytes`].
     #[serde(default, deserialize_with = "crate::size::optional_bytes")]
     pub auto_recover_min_free_bytes: Option<u64>,
+    /// See [`Config::auto_recover_target_free_bytes`].
+    #[serde(default, deserialize_with = "crate::size::optional_bytes")]
+    pub auto_recover_target_free_bytes: Option<u64>,
     /// See [`Config::auto_recover_targets`].
     pub auto_recover_targets: Option<bool>,
     /// See [`Config::scheduler_memory_pressure`].
@@ -1652,6 +1662,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_AUTO_SHARE_TARGET_FILES",
     "KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS",
     "KACHE_AUTO_RECOVER_MIN_FREE_BYTES",
+    "KACHE_AUTO_RECOVER_TARGET_FREE_BYTES",
     "KACHE_AUTO_RECOVER_TARGETS",
     "KACHE_SCHEDULER_MEMORY_PRESSURE",
     "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
@@ -1821,6 +1832,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_AUTO_RECOVER_MIN_FREE_BYTES",
         "cache.auto_recover_min_free_bytes",
+    ),
+    (
+        "KACHE_AUTO_RECOVER_TARGET_FREE_BYTES",
+        "cache.auto_recover_target_free_bytes",
     ),
     ("KACHE_AUTO_RECOVER_TARGETS", "cache.auto_recover_targets"),
     (
@@ -2755,6 +2770,8 @@ impl Config {
             Self::auto_clean_idle_targets_days_for(invocation, &file_config);
         let auto_recover_min_free_bytes =
             Self::auto_recover_min_free_bytes_for(invocation, &file_config);
+        let auto_recover_target_free_bytes =
+            Self::auto_recover_target_free_bytes_for(invocation, &file_config);
         let auto_recover_targets = Self::auto_recover_targets_enabled_for(invocation, &file_config);
         let scheduler_memory_pressure =
             Self::scheduler_memory_pressure_enabled_for(invocation, &file_config);
@@ -2941,6 +2958,7 @@ impl Config {
             auto_share_target_files,
             auto_clean_idle_targets_days,
             auto_recover_min_free_bytes,
+            auto_recover_target_free_bytes,
             auto_recover_targets,
             scheduler_memory_pressure,
             auto_clean_unused_units_days,
@@ -4193,6 +4211,27 @@ impl Config {
                     invocation.var(name).ok()
                 }))
             })
+    }
+
+    /// Free space a recovery pass works toward, `0` (three floors) by
+    /// default. `KACHE_AUTO_RECOVER_TARGET_FREE_BYTES` (env wins), else
+    /// `[cache] auto_recover_target_free_bytes`.
+    fn auto_recover_target_free_bytes_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, "KACHE_AUTO_RECOVER_TARGET_FREE_BYTES", ignore_env)
+            .ok()
+            .and_then(|s| parse_size_checked(&s, "KACHE_AUTO_RECOVER_TARGET_FREE_BYTES"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.auto_recover_target_free_bytes)
+            })
+            .unwrap_or(0)
     }
 
     /// Target removal under the free-space floor, off by default.
