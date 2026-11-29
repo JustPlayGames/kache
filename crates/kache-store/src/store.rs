@@ -4141,6 +4141,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.file_hash_cache().lookup_cached(path)
     }
 
+    /// [`Self::file_hash_lookup`] that also takes a row whose stamp differs
+    /// only by the ctime when the file is this store's blob of the row's hash
+    /// ([`crate::memo_blob_proof`]). For content hashes of files a key reads.
+    pub fn lookup_proving_blob(&self, path: &Path) -> crate::file_hash::FileHashLookup {
+        self.file_hash_cache()
+            .lookup_cached_proving_blob(path, &self.config.store_dir())
+    }
+
     /// Record a freshly-computed file content hash (the miss arm of
     /// [`Self::file_hash_lookup`]); best-effort.
     pub fn file_hash_record(&self, fingerprint: &crate::file_hash::FileFingerprint, hash: &str) {

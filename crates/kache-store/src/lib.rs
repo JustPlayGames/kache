@@ -16,6 +16,7 @@ mod index_turns;
 pub mod link;
 mod lock_hold;
 pub mod markers;
+pub mod memo_blob_proof;
 pub mod opcounts;
 pub mod prediction_codec;
 pub mod sharing;

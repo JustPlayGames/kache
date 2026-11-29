@@ -2402,6 +2402,43 @@ impl FileHashWarmup {
     }
 }
 
+/// How often [`log_memo_miss_counts`] writes its line.
+const MEMO_MISS_LOG_EVERY: Duration = Duration::from_secs(600);
+
+/// Every [`MEMO_MISS_LOG_EVERY`], one line of what HashFiles' memo misses
+/// were since the last one ([`kache_store::memo_blob_proof`]): how many rows
+/// a store link's moved ctime alone would have lost, and why the rest missed.
+fn log_memo_miss_counts() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    match *last {
+        None => {
+            *last = Some(now);
+            return;
+        }
+        Some(at) if now.duration_since(at) < MEMO_MISS_LOG_EVERY => return,
+        Some(_) => *last = Some(now),
+    }
+    let counts = kache_store::memo_blob_proof::take_memo_miss_counts();
+    if counts == kache_store::memo_blob_proof::MemoMissCounts::default() {
+        return;
+    }
+    tracing::info!(
+        no_row = counts.no_row,
+        ctime_only_proved = counts.ctime_only_proved,
+        proved_mib = counts.ctime_only_proved_bytes / (1024 * 1024),
+        ctime_only_not_blob = counts.ctime_only_not_blob,
+        ctime_only_writable = counts.ctime_only_writable,
+        ctime_only_other = counts.ctime_only_other,
+        mtime_moved_linked = counts.mtime_moved_linked,
+        other = counts.other,
+        "file hash memo misses in the last 10 min (store links proved by their blob)"
+    );
+}
+
 fn prepare_hash_warmup_with(
     key: &FileHashCacheKey,
     observe: impl Fn(&Path) -> Result<crate::cache_key::ObservedFingerprint>,
@@ -3793,6 +3830,7 @@ impl Daemon {
     /// reads (settled hashes are in the in-memory cache already), so a busy
     /// index drops them rather than holding anyone up.
     pub(crate) fn flush_file_hash_records(&self) {
+        log_memo_miss_counts();
         self.flush_handed_memo_rows();
         let batch = match self.pending_file_hashes.lock() {
             Ok(mut pending) if !pending.is_empty() => std::mem::take(&mut *pending),
@@ -4409,7 +4447,7 @@ impl Daemon {
             // record to the batched flush, so nothing here waits for a writer.
             let path = Path::new(&file.path);
             let computed: anyhow::Result<(String, bool, u64)> =
-                match self.with_hash_reader(&mut own, |store| Ok(store.file_hash_lookup(path))) {
+                match self.with_hash_reader(&mut own, |store| Ok(store.lookup_proving_blob(path))) {
                     Ok(crate::cache_key::FileHashLookup::Hit(hash)) => Ok((hash, true, 0)),
                     Ok(crate::cache_key::FileHashLookup::NeedsHash(fp)) => {
                         crate::cache_key::hash_file(path).map(|hash| {
