@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_hash::REDATE_SERVE_CTIME_WINDOW_NS;
 use crate::file_hash::hash_file;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -197,4 +198,138 @@ fn chrono_free_now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
+}
+
+/// A check unit's writable `.rmeta` with a re-dated row recorded at its
+/// stamp but for a ctime `row_ctime_before_ns` earlier, as Cargo's re-date
+/// leaves it after kache recorded the row; `rule` is the row's.
+struct Redated {
+    _dir: tempfile::TempDir,
+    store_dir: PathBuf,
+    cache: FileHashCache<'static>,
+    file: PathBuf,
+    hash: String,
+}
+
+fn redated(row_ctime_before_ns: i64, plain_rule: bool) -> Redated {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let file = dir.path().join("libdep-0123.rmeta");
+    fs::write(&file, vec![3u8; 128 * 1024]).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let hash = hash_file(&file).unwrap();
+    let mut row = FileFingerprint::from_path(&file).unwrap();
+    row.ctime_ns -= row_ctime_before_ns;
+    let cache = FileHashCache::open(&dir.path().join("index.db")).unwrap();
+    if plain_rule {
+        cache.put(&row, &hash).unwrap();
+    } else {
+        cache.put_redated(&row, &hash).unwrap();
+    }
+    Redated {
+        _dir: dir,
+        store_dir,
+        cache,
+        file,
+        hash,
+    }
+}
+
+fn lookup_redated(redated: &Redated) -> FileHashLookup {
+    redated
+        .cache
+        .lookup_cached_proving_blob(&redated.file, &redated.store_dir)
+}
+
+#[test]
+fn cargos_redate_of_a_writable_rmeta_is_served_unread() {
+    let redated = redated(15_000_000, false);
+    take_memo_miss_counts();
+    take_redate_audits();
+    let found = lookup_redated(&redated);
+    assert_hit(found, &redated.hash);
+    let counts = take_memo_miss_counts();
+    assert_eq!(
+        (counts.ctime_only_redated, counts.ctime_only_writable),
+        (1, 0),
+        "{counts:?}"
+    );
+    assert_eq!(counts.ctime_only_redated_bytes, 128 * 1024, "{counts:?}");
+    for _ in 1..REDATE_AUDIT_EVERY * 2 {
+        lookup_redated(&redated);
+    }
+    let audits = take_redate_audits();
+    assert_eq!(
+        audits.len(),
+        2,
+        "one in {REDATE_AUDIT_EVERY} served goes to be read again"
+    );
+    assert_eq!(audits[0].hash, redated.hash);
+    assert_eq!(
+        audit_redated(&audits[0], hash_file),
+        RedateAuditOutcome::Same
+    );
+}
+
+#[test]
+fn a_writable_files_other_rows_are_hashed() {
+    for (before_ns, plain, why) in [
+        (
+            REDATE_SERVE_CTIME_WINDOW_NS + 1,
+            false,
+            "past the serve window the ctime may be any later change",
+        ),
+        (
+            15_000_000,
+            true,
+            "only a re-dated row stands for kache's own mtime",
+        ),
+    ] {
+        let redated = redated(before_ns, plain);
+        take_memo_miss_counts();
+        assert_hashed(lookup_redated(&redated), why);
+        let counts = take_memo_miss_counts();
+        assert_eq!(
+            (counts.ctime_only_redated, counts.ctime_only_writable),
+            (0, 1),
+            "{why}: {counts:?}"
+        );
+    }
+    let redated = redated(15_000_000, false);
+    let after_now = chrono_free_now_secs() + 3600;
+    crate::file_hash::with_boot_time_for_tests(after_now, || {
+        assert_hashed(
+            lookup_redated(&redated),
+            "a re-dated row from before the boot may describe bytes a hard stop zeroed",
+        );
+    });
+}
+
+#[test]
+fn an_audit_compares_only_the_stamp_it_served() {
+    let redated = redated(15_000_000, false);
+    let audit = RedateAudit {
+        fingerprint: FileFingerprint::from_path(&redated.file).unwrap(),
+        hash: redated.hash.clone(),
+    };
+    take_memo_miss_counts();
+    assert_eq!(
+        audit_redated(&audit, |_| Ok("ff".repeat(32))),
+        RedateAuditOutcome::Differ,
+        "other bytes at the served stamp are a stale answer"
+    );
+    tick();
+    fs::write(&redated.file, vec![4u8; 128 * 1024]).unwrap();
+    assert_eq!(
+        audit_redated(&audit, |_| panic!("a moved stamp is not read")),
+        RedateAuditOutcome::Moved,
+        "a rebuild since says nothing about what was served"
+    );
+    let counts = take_memo_miss_counts();
+    assert_eq!(
+        (counts.redate_audit_differ, counts.redate_audit_moved),
+        (1, 1),
+        "{counts:?}"
+    );
 }

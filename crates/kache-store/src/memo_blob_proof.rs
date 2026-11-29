@@ -23,6 +23,16 @@
 //! write corrupts the store's blob itself, which every restore then serves,
 //! and blob healing is what finds it. Unix only: NTFS and ReFS links and
 //! read-only bits are a proof of their own.
+//!
+//! A writable file whose row differs only by the ctime is no blob, but when
+//! its row is a re-dated one ([`FILE_HASH_RULE_REDATED`]) the moved ctime is
+//! Cargo's re-date of a check unit's `.rmeta` that kache wrote, 0-20 ms after
+//! kache recorded the row: [`FileHashCache::redated_row_hash`] serves it
+//! without the read and says what it admits. Every
+//! [`REDATE_AUDIT_EVERY`]th such file goes to the daemon to be read again
+//! ([`take_redate_audits`], [`audit_redated`]), which logs any that differ.
+//!
+//! [`FILE_HASH_RULE_REDATED`]: crate::file_hash::FILE_HASH_RULE_REDATED
 
 use crate::file_hash::{FileFingerprint, FileHashCache, FileHashLookup};
 use std::path::Path;
@@ -41,8 +51,22 @@ pub struct MemoMissCounts {
     /// A row that differs only by the ctime, refused: the file is not the
     /// blob of the row's hash (a private copy, another inode, no blob).
     pub ctime_only_not_blob: u64,
-    /// A row that differs only by the ctime, refused: the file is writable.
+    /// A row that differs only by the ctime, refused: the file is writable
+    /// and the row is not a re-dated one within its window.
     pub ctime_only_writable: u64,
+    /// A writable file's re-dated row that differs only by Cargo's re-date
+    /// of the ctime, taken without reading the file.
+    pub ctime_only_redated: u64,
+    /// The bytes those re-dated files did not read again.
+    pub ctime_only_redated_bytes: u64,
+    /// Re-dated files read again by [`audit_redated`]: their bytes hashed
+    /// to the row's hash.
+    pub redate_audit_same: u64,
+    /// Re-dated files read again whose bytes did NOT hash to the row's hash
+    /// while their stamp was the one served: a stale answer.
+    pub redate_audit_differ: u64,
+    /// Re-dated files not read again: gone, or another stamp by then.
+    pub redate_audit_moved: u64,
     /// A row that differs only by the ctime, refused: the file's stamp moved
     /// again between the lookup's stat and the proof's, or no store to look in.
     pub ctime_only_other: u64,
@@ -58,6 +82,11 @@ static PROVED: AtomicU64 = AtomicU64::new(0);
 static PROVED_BYTES: AtomicU64 = AtomicU64::new(0);
 static NOT_BLOB: AtomicU64 = AtomicU64::new(0);
 static WRITABLE: AtomicU64 = AtomicU64::new(0);
+static REDATED: AtomicU64 = AtomicU64::new(0);
+static REDATED_BYTES: AtomicU64 = AtomicU64::new(0);
+static AUDIT_SAME: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DIFFER: AtomicU64 = AtomicU64::new(0);
+static AUDIT_MOVED: AtomicU64 = AtomicU64::new(0);
 static CTIME_OTHER: AtomicU64 = AtomicU64::new(0);
 static MTIME_MOVED_LINKED: AtomicU64 = AtomicU64::new(0);
 static OTHER: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +101,11 @@ pub fn take_memo_miss_counts() -> MemoMissCounts {
         ctime_only_proved_bytes: take(&PROVED_BYTES),
         ctime_only_not_blob: take(&NOT_BLOB),
         ctime_only_writable: take(&WRITABLE),
+        ctime_only_redated: take(&REDATED),
+        ctime_only_redated_bytes: take(&REDATED_BYTES),
+        redate_audit_same: take(&AUDIT_SAME),
+        redate_audit_differ: take(&AUDIT_DIFFER),
+        redate_audit_moved: take(&AUDIT_MOVED),
         ctime_only_other: take(&CTIME_OTHER),
         mtime_moved_linked: take(&MTIME_MOVED_LINKED),
         other: take(&OTHER),
@@ -139,6 +173,91 @@ fn keep_writable_sample(fingerprint: &FileFingerprint, row_ctime_ns: i64) {
 
 #[cfg(not(unix))]
 fn keep_writable_sample(_: &FileFingerprint, _: i64) {}
+
+/// One in this many files served by their re-dated row is read again.
+pub const REDATE_AUDIT_EVERY: u64 = 8;
+
+/// At most this many served files wait to be read again; more are not kept.
+pub const REDATE_AUDITS_KEPT: usize = 32;
+
+/// A file served by its re-dated row, to read again: the stamp it was served
+/// at and the hash served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedateAudit {
+    /// The stamp the file had when its row was served.
+    pub fingerprint: FileFingerprint,
+    /// The hash served.
+    pub hash: String,
+}
+
+static REDATE_SERVED_SEQ: AtomicU64 = AtomicU64::new(0);
+static REDATE_AUDITS: std::sync::Mutex<Vec<RedateAudit>> = std::sync::Mutex::new(Vec::new());
+
+/// The served files waiting to be read again, which starts them again from
+/// none.
+pub fn take_redate_audits() -> Vec<RedateAudit> {
+    REDATE_AUDITS
+        .lock()
+        .map(|mut audits| std::mem::take(&mut *audits))
+        .unwrap_or_default()
+}
+
+fn keep_redate_audit(fingerprint: &FileFingerprint, hash: &str) {
+    if !REDATE_SERVED_SEQ
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(REDATE_AUDIT_EVERY)
+    {
+        return;
+    }
+    let Ok(mut audits) = REDATE_AUDITS.lock() else {
+        return;
+    };
+    if audits.len() < REDATE_AUDITS_KEPT {
+        audits.push(RedateAudit {
+            fingerprint: fingerprint.clone(),
+            hash: hash.to_string(),
+        });
+    }
+}
+
+/// What reading a served file again found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedateAuditOutcome {
+    /// The bytes hash to the hash served.
+    Same,
+    /// The stamp is the one served, before and after the read, and the bytes
+    /// hash to something else: the row served a stale hash.
+    Differ,
+    /// Gone, unreadable, or another stamp by then: nothing to compare.
+    Moved,
+}
+
+/// Read `audit`'s file again with `hash_file` and count what it found: its
+/// stamp before and after the read must be the one served for the bytes to
+/// say anything about the answer.
+pub fn audit_redated(
+    audit: &RedateAudit,
+    hash_file: impl FnOnce(&Path) -> anyhow::Result<String>,
+) -> RedateAuditOutcome {
+    let path = Path::new(&audit.fingerprint.path);
+    let unchanged = || FileFingerprint::from_path(path).is_ok_and(|now| now == audit.fingerprint);
+    let outcome = if !unchanged() {
+        RedateAuditOutcome::Moved
+    } else {
+        match hash_file(path) {
+            Ok(_) if !unchanged() => RedateAuditOutcome::Moved,
+            Ok(hash) if hash == audit.hash => RedateAuditOutcome::Same,
+            Ok(_) => RedateAuditOutcome::Differ,
+            Err(_) => RedateAuditOutcome::Moved,
+        }
+    };
+    count(match outcome {
+        RedateAuditOutcome::Same => &AUDIT_SAME,
+        RedateAuditOutcome::Differ => &AUDIT_DIFFER,
+        RedateAuditOutcome::Moved => &AUDIT_MOVED,
+    });
+    outcome
+}
 
 /// Why a file was not taken as the blob of a row's hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +332,9 @@ impl FileHashCache<'_> {
                 None
             }
             Err(Refusal::Writable) => {
+                if let Some(hash) = self.served_redated(fingerprint, &hash) {
+                    return Some(hash);
+                }
                 count(&WRITABLE);
                 keep_writable_sample(fingerprint, row.ctime_ns);
                 None
@@ -222,6 +344,26 @@ impl FileHashCache<'_> {
                 None
             }
         }
+    }
+}
+
+impl FileHashCache<'_> {
+    /// `hash` when the path's row is a re-dated row of `hash` that
+    /// [`Self::redated_row_hash`] serves for `fingerprint`, and the file
+    /// still has that whole stamp: no write since the lookup's stat.
+    fn served_redated(&self, fingerprint: &FileFingerprint, hash: &str) -> Option<String> {
+        let served = self.redated_row_hash(fingerprint)?;
+        if served != hash {
+            return None;
+        }
+        let now = FileFingerprint::from_path(Path::new(&fingerprint.path)).ok()?;
+        if now != *fingerprint {
+            return None;
+        }
+        count(&REDATED);
+        REDATED_BYTES.fetch_add(fingerprint.size.max(0) as u64, Ordering::Relaxed);
+        keep_redate_audit(fingerprint, &served);
+        Some(served)
     }
 }
 

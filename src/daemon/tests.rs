@@ -6059,7 +6059,8 @@ fn handle_hash_files_remembers_a_hash_only_if_its_stamp_had_settled() {
 }
 
 /// Cargo's re-date of a check output kache restored moves only its ctime,
-/// so the stamp the next units ask about has not settled. The bytes read
+/// so the stamp the next units ask about has not settled. Within the serve
+/// window the re-dated row answers without a read. Past it, the bytes read
 /// for the first of them match the re-dated row, which lets the daemon
 /// remember the hash for that stamp: the others asking at once are served
 /// from memory instead of each reading the file before the row lands.
@@ -6087,30 +6088,47 @@ fn handle_hash_files_remembers_a_redated_output_it_read() {
         (results[0].clone(), results[1].clone())
     };
 
+    let record_redated = |file: &Path, hash: &str, ctime_before_ns: i64| {
+        let mut recorded = crate::cache_key::FileFingerprint::from_path(file).unwrap();
+        recorded.ctime_ns -= ctime_before_ns;
+        crate::store::Store::open(&config)
+            .unwrap()
+            .record_redated_file_hashes(&[(recorded, hash)]);
+    };
+
+    // Cargo's re-date just after kache recorded the row: answered from the
+    // row without reading the file.
     let file = dir.path().join("libdep.rmeta");
     std::fs::write(&file, vec![3u8; 70 * 1024]).unwrap();
-    let recorded = crate::cache_key::FileFingerprint::from_path(&file).unwrap();
     let hash = crate::cache_key::hash_file(&file).unwrap();
-    crate::store::Store::open(&config)
-        .unwrap()
-        .record_redated_file_hashes(&[(recorded, hash.as_str())]);
+    // The row's ctime is set 15 ms before the file's after the re-date, so
+    // a slow store open under load cannot push it past the window.
     redate(&file);
+    record_redated(&file, &hash, 15_000_000);
     let (first, second) = ask_twice(&file);
     assert_eq!(first.hash.as_deref(), Some(hash.as_str()));
+    assert!(first.cache_hit && first.bytes_hashed == 0, "{first:?}");
+    assert!(second.cache_hit && second.bytes_hashed == 0, "{second:?}");
+
+    // A ctime past the serve window but inside the re-date window: read
+    // once, then remembered because the bytes are the row's.
+    let late = dir.path().join("liblate.rmeta");
+    std::fs::write(&late, vec![5u8; 70 * 1024]).unwrap();
+    let late_hash = crate::cache_key::hash_file(&late).unwrap();
+    let past_serve = kache_store::file_hash::REDATE_SERVE_CTIME_WINDOW_NS + 1_000_000_000;
+    record_redated(&late, &late_hash, past_serve);
+    let (first, second) = ask_twice(&late);
+    assert_eq!(first.hash.as_deref(), Some(late_hash.as_str()));
     assert!(!first.cache_hit && first.bytes_hashed > 0);
     assert!(second.cache_hit, "the re-dated stamp is remembered");
     assert_eq!(second.bytes_hashed, 0);
 
-    // Same size and mtime, other bytes: the row does not vouch for them.
+    // Same, other bytes: the row does not vouch for them.
     let other = dir.path().join("libother.rmeta");
     std::fs::write(&other, vec![4u8; 70 * 1024]).unwrap();
-    let recorded = crate::cache_key::FileFingerprint::from_path(&other).unwrap();
-    crate::store::Store::open(&config)
-        .unwrap()
-        .record_redated_file_hashes(&[(recorded, hash.as_str())]);
-    redate(&other);
+    record_redated(&other, &late_hash, past_serve);
     let (first, second) = ask_twice(&other);
-    assert_ne!(first.hash.as_deref(), Some(hash.as_str()));
+    assert_ne!(first.hash.as_deref(), Some(late_hash.as_str()));
     assert!(
         !second.cache_hit,
         "bytes the row does not describe are not kept"

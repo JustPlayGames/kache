@@ -2432,6 +2432,11 @@ fn log_memo_miss_counts() {
         proved_mib = counts.ctime_only_proved_bytes / (1024 * 1024),
         ctime_only_not_blob = counts.ctime_only_not_blob,
         ctime_only_writable = counts.ctime_only_writable,
+        ctime_only_redated = counts.ctime_only_redated,
+        redated_mib = counts.ctime_only_redated_bytes / (1024 * 1024),
+        redate_audit_same = counts.redate_audit_same,
+        redate_audit_differ = counts.redate_audit_differ,
+        redate_audit_moved = counts.redate_audit_moved,
         ctime_only_other = counts.ctime_only_other,
         mtime_moved_linked = counts.mtime_moved_linked,
         other = counts.other,
@@ -2448,6 +2453,42 @@ fn log_memo_miss_counts() {
             ctime_past_mtime_ms = sample.ctime_past_mtime_ms,
             "file hash memo miss sample: a writable file whose ctime alone moved"
         );
+    }
+}
+
+/// Read again, on a thread of their own, the files HashFiles served by a
+/// re-dated row without reading them ([`kache_store::memo_blob_proof`]), one
+/// batch at a time, and log any whose bytes differ from what was served.
+fn audit_redated_rows() {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let audits = kache_store::memo_blob_proof::take_redate_audits();
+    if audits.is_empty()
+        || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("kache-redate-audit".into())
+        .spawn(move || {
+            for audit in &audits {
+                let outcome = kache_store::memo_blob_proof::audit_redated(
+                    audit,
+                    crate::cache_key::hash_file,
+                );
+                if outcome == kache_store::memo_blob_proof::RedateAuditOutcome::Differ {
+                    tracing::error!(
+                        path = %audit.fingerprint.path,
+                        "redated memo row served a hash its file's bytes do not have"
+                    );
+                }
+            }
+            RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3843,6 +3884,7 @@ impl Daemon {
     /// index drops them rather than holding anyone up.
     pub(crate) fn flush_file_hash_records(&self) {
         log_memo_miss_counts();
+        audit_redated_rows();
         self.flush_handed_memo_rows();
         let batch = match self.pending_file_hashes.lock() {
             Ok(mut pending) if !pending.is_empty() => std::mem::take(&mut *pending),

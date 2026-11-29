@@ -399,6 +399,52 @@ impl<'db> FileHashCache<'db> {
             .is_ok_and(|row| row.is_some())
     }
 
+    /// The hash of a [`FILE_HASH_RULE_REDATED`] row of this boot that
+    /// differs from `fingerprint` only by a ctime later than the row's, by
+    /// at most [`REDATE_SERVE_CTIME_WINDOW_NS`]: Cargo's re-date of an
+    /// output whose mtime kache had already set to the unit's invocation
+    /// time, served without reading the file.
+    ///
+    /// The one stale answer this admits is a write in place (the same inode)
+    /// of as many bytes, landing after kache took the row's stamp and before
+    /// Cargo's re-date, which then puts the mtime back to the invocation
+    /// time; or any later such write that sets the mtime back to that time
+    /// to the nanosecond itself, within the window. kache takes the row's
+    /// stamp after its own last write of the file; rustc, Cargo and kache's
+    /// seeding replace an output by a rename (another inode); Cargo's build
+    /// lock keeps every other Cargo and wrapper out of the target meanwhile;
+    /// and each run of a unit has an invocation time of its own, so no later
+    /// run's output can carry this row's mtime. The daemon re-reads some of
+    /// the files served this way and logs any that differ
+    /// ([`crate::memo_blob_proof`]).
+    pub fn redated_row_hash(&self, fingerprint: &FileFingerprint) -> Option<String> {
+        if !file_stamp_memo_eligible(fingerprint.inode, fingerprint.refs_id, cfg!(windows)) {
+            return None;
+        }
+        self.db()
+            .query_row(
+                "SELECT hash FROM file_hashes
+                 WHERE path = ?1 AND size = ?2 AND mtime_ns = ?3 AND inode = ?4 AND rule = ?5
+                   AND ctime_ns < ?6 AND ?6 - ctime_ns <= ?7 AND refs_id IS ?8
+                   AND updated_at >= datetime(?9, 'unixepoch')",
+                params![
+                    fingerprint.path,
+                    fingerprint.size,
+                    fingerprint.mtime_ns,
+                    fingerprint.inode,
+                    FILE_HASH_RULE_REDATED,
+                    fingerprint.ctime_ns,
+                    REDATE_SERVE_CTIME_WINDOW_NS,
+                    fingerprint.refs_id.as_ref().map(|id| id.as_slice()),
+                    memo_rows_valid_since(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     /// Memoised hashes for many files in one statement per chunk, keyed by
     /// path. A row counts only when its whole stamp matches, so a file that
     /// changed since it was recorded reads as absent, exactly as with [`get`].
@@ -1307,6 +1353,13 @@ pub const FILE_HASH_RULE_REDATED: i64 = FILE_HASH_RULE | (1 << 16);
 /// `utimensat` (under 1 s measured on a loaded machine), with room to spare.
 /// Later, the settle window has passed for that stamp anyway.
 pub const REDATE_CTIME_WINDOW_NS: i64 = 10_000_000_000;
+
+/// How much later than a [`FILE_HASH_RULE_REDATED`] row's ctime a file's
+/// ctime may be for the row to be served without reading the file
+/// ([`FileHashCache::redated_row_hash`]). Cargo's re-date lands 0-20 ms after
+/// kache records the row (A59's samples on a loaded machine), so this is
+/// a hundred times that and five times tighter than the window for a read.
+pub const REDATE_SERVE_CTIME_WINDOW_NS: i64 = 2_000_000_000;
 
 fn file_hashes_have_rule(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
