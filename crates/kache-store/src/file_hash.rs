@@ -214,10 +214,13 @@ pub trait IndexSource {
 
 /// A [`FileHashCache`]'s connection, for as long as one statement needs it.
 /// The time from asking for it (a pooled store's wait included) to letting it
-/// go counts toward this thread's [`index_held_ns`].
+/// go counts toward this thread's [`index_held_ns`], once: a guard taken while
+/// another is held on the thread (a batch's statements inside its
+/// transaction) adds nothing of its own.
 pub struct IndexRef<'a> {
     conn: IndexConn<'a>,
-    since: Instant,
+    /// When the thread's outermost guard was taken; `None` for an inner one.
+    since: Option<Instant>,
 }
 
 enum IndexConn<'a> {
@@ -238,13 +241,17 @@ impl std::ops::Deref for IndexRef<'_> {
 
 impl Drop for IndexRef<'_> {
     fn drop(&mut self) {
-        let held = u64::try_from(self.since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        INDEX_HELD_NS.with(|total| total.set(total.get().saturating_add(held)));
+        INDEX_GUARDS.with(|guards| guards.set(guards.get().saturating_sub(1)));
+        if let Some(since) = self.since {
+            let held = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            INDEX_HELD_NS.with(|total| total.set(total.get().saturating_add(held)));
+        }
     }
 }
 
 thread_local! {
     static INDEX_HELD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static INDEX_GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Nanoseconds this thread has held connections from [`FileHashCache::db`]
@@ -320,7 +327,11 @@ impl<'db> FileHashCache<'db> {
     }
 
     pub fn db(&self) -> IndexRef<'_> {
-        let since = Instant::now();
+        let outermost = INDEX_GUARDS.with(|guards| {
+            guards.set(guards.get() + 1);
+            guards.get() == 1
+        });
+        let since = outermost.then(Instant::now);
         let conn = match self {
             Self::Borrowed(db) | Self::Compressing(db) => IndexConn::Plain(db),
             Self::Store(store, _) => IndexConn::Lent(store.index()),
@@ -2298,6 +2309,29 @@ mod tests {
         assert!(
             held >= Duration::from_millis(100),
             "the put waited ~150 ms for the lock, counted {held:?}"
+        );
+    }
+
+    /// A batch holds one guard across its statements, each of which takes
+    /// another: the time counts once, not once per guard.
+    #[test]
+    fn index_held_time_counts_nested_guards_once() {
+        let db = Connection::open_in_memory().unwrap();
+        let cache = FileHashCache::Borrowed(&db);
+        let before = index_held_ns();
+        let wall = Instant::now();
+        {
+            let _outer = cache.db();
+            for _ in 0..4 {
+                let _inner = cache.db();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        let wall = wall.elapsed();
+        let held = Duration::from_nanos(index_held_ns() - before);
+        assert!(
+            held >= Duration::from_millis(120) && held <= wall,
+            "the guards were held {wall:?} in all, counted {held:?}"
         );
     }
 
