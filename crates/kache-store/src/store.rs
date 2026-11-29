@@ -3124,9 +3124,25 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         .execute_batch("ALTER TABLE target_roots ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0");
 
     crate::file_hash::ensure_file_hash_cache_schema(db)?;
-    db.pragma_update(None, "user_version", generation.max(INDEX_SCHEMA_GENERATION))?;
+    stamp_index_schema_generation(db)
+}
 
-    Ok(())
+/// Stamp [`INDEX_SCHEMA_GENERATION`] after the DDL, unless the index already
+/// carries it or a higher one.
+///
+/// The generation read at the top of [`initialize_db`] can be stale by now: a
+/// newer release may have run its own DDL and stamped its number while ours
+/// ran. So the stamp reads the generation again with the write lock held
+/// (`BEGIN IMMEDIATE`) until it commits, and writes only when that number is
+/// lower than ours. On a current index nothing is written, so the WAL does
+/// not grow.
+fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let generation: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if generation < INDEX_SCHEMA_GENERATION {
+        tx.pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION)?;
+    }
+    tx.commit()
 }
 
 /// The `user_version` an index carries once every statement of

@@ -728,6 +728,76 @@ fn ddl_on_a_newer_index_never_stamps_its_generation_down() {
     assert_eq!(generation, newer, "the newer generation was stamped down");
 }
 
+/// The stamp after the DDL writes nothing on a current index: rewriting even
+/// the same `user_version` would append a frame to the WAL.
+#[test]
+fn a_current_generation_leaves_the_wal_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let wal = dir.path().join("index.db-wal");
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+
+    stamp_index_schema_generation(&db).unwrap();
+
+    assert_eq!(
+        fs::metadata(&wal).unwrap().len(),
+        0,
+        "a current generation was written again"
+    );
+}
+
+/// A newer release that stamps its generation while this one runs its DDL
+/// keeps it: the stamp reads the generation again under the write lock, not
+/// the one [`initialize_db`] read before the DDL.
+#[test]
+fn a_concurrent_upgrade_keeps_its_newer_generation() {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static BLOCKED: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+    fn wait_for_writer(_: i32) -> bool {
+        BLOCKED.with(|slot| {
+            if let Some(sender) = slot.borrow_mut().take() {
+                let _ = sender.send(());
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let writer = open_index_db(&path).unwrap();
+    writer
+        .pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION - 1)
+        .unwrap();
+    let mut reader = Connection::open(&path).unwrap();
+    let newer = INDEX_SCHEMA_GENERATION + 1;
+    let upgrade =
+        rusqlite::Transaction::new_unchecked(&writer, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+    upgrade.pragma_update(None, "user_version", newer).unwrap();
+
+    // The stamp waits for the upgrade's write lock; the upgrade commits once
+    // the stamp is waiting, so a read taken before the lock would be stale.
+    let (blocked, waiting) = mpsc::channel();
+    let stamp = std::thread::spawn(move || {
+        BLOCKED.with(|slot| *slot.borrow_mut() = Some(blocked));
+        reader.busy_handler(Some(wait_for_writer)).unwrap();
+        stamp_index_schema_generation(&reader)
+    });
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    upgrade.commit().unwrap();
+    stamp.join().unwrap().unwrap();
+    let generation: i64 = writer
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(generation, newer, "the stamp wrote over a newer generation");
+}
+
 /// GC in releases 0.27 to 1.0 opens the index when it starts and rebuilds
 /// a rowid `file_hashes` table, without `rule`, when it ends. If this
 /// release opened the index in between, the rebuild leaves generation 9 in
