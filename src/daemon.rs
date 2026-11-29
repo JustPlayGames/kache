@@ -2437,6 +2437,18 @@ fn log_memo_miss_counts() {
         other = counts.other,
         "file hash memo misses in the last 10 min (store links proved by their blob)"
     );
+    // What moves writable files' ctime is not known yet: a few of them each
+    // time, to name it (KACHE-A59; nothing takes their rows back).
+    for sample in kache_store::memo_blob_proof::take_writable_samples() {
+        tracing::info!(
+            path = %sample.path,
+            mode = format_args!("{:o}", sample.mode),
+            nlink = sample.nlink,
+            ctime_past_row_ms = sample.ctime_past_row_ms,
+            ctime_past_mtime_ms = sample.ctime_past_mtime_ms,
+            "file hash memo miss sample: a writable file whose ctime alone moved"
+        );
+    }
 }
 
 fn prepare_hash_warmup_with(

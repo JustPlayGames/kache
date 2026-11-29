@@ -82,6 +82,64 @@ fn count(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+/// At most this many [`WritableSample`]s are kept between two
+/// [`take_writable_samples`] calls.
+pub const WRITABLE_SAMPLES_KEPT: usize = 4;
+
+/// One writable file whose memo row differed only by the ctime: what the
+/// daemon logs so that whatever moves those files' ctime can be named (a
+/// measurement; nothing takes such a row back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritableSample {
+    /// The file.
+    pub path: String,
+    /// Its permission bits.
+    pub mode: u32,
+    /// Its link count.
+    pub nlink: u64,
+    /// How far its ctime is past the row's, in milliseconds.
+    pub ctime_past_row_ms: i64,
+    /// How far its ctime is past its own mtime, in milliseconds.
+    pub ctime_past_mtime_ms: i64,
+}
+
+static WRITABLE_SAMPLES: std::sync::Mutex<Vec<WritableSample>> = std::sync::Mutex::new(Vec::new());
+
+/// The writable samples kept since the last call (at most
+/// [`WRITABLE_SAMPLES_KEPT`]), which starts them again from none.
+pub fn take_writable_samples() -> Vec<WritableSample> {
+    WRITABLE_SAMPLES
+        .lock()
+        .map(|mut samples| std::mem::take(&mut *samples))
+        .unwrap_or_default()
+}
+
+/// Keep `fingerprint` as a writable sample while fewer than
+/// [`WRITABLE_SAMPLES_KEPT`] are kept: one stat, only then.
+#[cfg(unix)]
+fn keep_writable_sample(fingerprint: &FileFingerprint, row_ctime_ns: i64) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(mut samples) = WRITABLE_SAMPLES.lock() else {
+        return;
+    };
+    if samples.len() >= WRITABLE_SAMPLES_KEPT {
+        return;
+    }
+    let Ok(metadata) = std::fs::metadata(&fingerprint.path) else {
+        return;
+    };
+    samples.push(WritableSample {
+        path: fingerprint.path.clone(),
+        mode: metadata.mode() & 0o7777,
+        nlink: metadata.nlink(),
+        ctime_past_row_ms: (fingerprint.ctime_ns - row_ctime_ns) / 1_000_000,
+        ctime_past_mtime_ms: (fingerprint.ctime_ns - fingerprint.mtime_ns) / 1_000_000,
+    });
+}
+
+#[cfg(not(unix))]
+fn keep_writable_sample(_: &FileFingerprint, _: i64) {}
+
 /// Why a file was not taken as the blob of a row's hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -156,6 +214,7 @@ impl FileHashCache<'_> {
             }
             Err(Refusal::Writable) => {
                 count(&WRITABLE);
+                keep_writable_sample(fingerprint, row.ctime_ns);
                 None
             }
             Err(Refusal::Moved) => {

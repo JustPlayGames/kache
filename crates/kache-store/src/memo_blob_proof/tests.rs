@@ -114,9 +114,34 @@ fn a_writable_link_is_hashed() {
     let linked = linked();
     tick();
     fs::set_permissions(&linked.file, fs::Permissions::from_mode(0o644)).unwrap();
+    take_writable_samples();
     assert_hashed(
         lookup(&linked),
         "a writable inode may have been written in place",
+    );
+    let samples = take_writable_samples();
+    assert_eq!(
+        samples.len(),
+        1,
+        "the refusal is sampled for the daemon's log: {samples:?}"
+    );
+    let sample = &samples[0];
+    assert_eq!(sample.path, linked.file.to_string_lossy(), "{sample:?}");
+    assert_eq!((sample.mode, sample.nlink), (0o644, 2), "{sample:?}");
+    assert!(
+        sample.ctime_past_row_ms >= 0,
+        "the chmod came after the row: {sample:?}"
+    );
+    for _ in 0..WRITABLE_SAMPLES_KEPT + 2 {
+        tick();
+        fs::set_permissions(&linked.file, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::set_permissions(&linked.file, fs::Permissions::from_mode(0o644)).unwrap();
+        lookup(&linked);
+    }
+    assert_eq!(
+        take_writable_samples().len(),
+        WRITABLE_SAMPLES_KEPT,
+        "the log keeps a few samples per window, not every refusal"
     );
 }
 
