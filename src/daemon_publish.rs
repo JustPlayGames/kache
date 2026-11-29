@@ -829,6 +829,7 @@ fn take_staged(
                 &request.stderr,
                 request.compile_time_ms,
                 rustc.unit.as_deref().unwrap_or_default(),
+                rustc.registry_package.as_deref(),
                 rustc.rustc_version.as_deref(),
             )
         }
@@ -995,8 +996,8 @@ fn release(daemon: &Arc<Daemon>, config: &Config, published: Published) {
 }
 
 /// What a wrapper does after a synchronous rustc put, for a stored
-/// hand-off: the entry's unit, unless its registration wrote it, and the
-/// prestage records. The outputs' memo rows follow once the snapshots are
+/// hand-off: the entry's unit and registry package, unless its registration
+/// wrote them, and the prestage records. The outputs' memo rows follow once the snapshots are
 /// gone ([`seed_rustc_outputs`]).
 fn finish_rustc_store(
     config: &Config,
@@ -1006,8 +1007,11 @@ fn finish_rustc_store(
     unit_registered: bool,
 ) {
     if !unit_registered
-        && let Some(unit) = &rustc.unit
-        && let Err(error) = store.record_entry_unit(cache_key, unit)
+        && let Err(error) = store.record_entry_unit(
+            cache_key,
+            rustc.unit.as_deref().unwrap_or_default(),
+            rustc.registry_package.as_deref(),
+        )
     {
         tracing::debug!("recording the unit of {cache_key} failed: {error}");
     }
@@ -1991,6 +1995,7 @@ mod tests {
                     redated: false,
                 }],
                 unit: None,
+                registry_package: None,
                 rustc_version: None,
                 prestage: Vec::new(),
                 staged: Some(StagedPublish {
@@ -2053,6 +2058,7 @@ mod tests {
                     redated: false,
                 }],
                 unit: None,
+                registry_package: None,
                 rustc_version: None,
                 prestage: Vec::new(),
                 staged: Some(StagedPublish {
@@ -2232,6 +2238,7 @@ mod tests {
                 redated: false,
             }],
             unit: None,
+            registry_package: None,
             rustc_version: None,
             prestage: Vec::new(),
             staged: Some(StagedPublish {

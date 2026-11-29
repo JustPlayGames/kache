@@ -336,6 +336,7 @@ fn hand_off_staged(
             profile: handoff.profile.to_string(),
             outputs,
             unit: handoff.args.get_codegen_opt("metadata").map(str::to_string),
+            registry_package: super::registry_package(handoff.args.invocation_env()),
             rustc_version: handoff.rustc_version.map(str::to_string),
             prestage,
             staged: Some(StagedPublish {

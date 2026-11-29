@@ -6114,9 +6114,9 @@ fn run_parsed_rustc(
     match put {
         Ok(result) => {
             store_put = result;
-            if let Some(unit) = args.get_codegen_opt("metadata")
-                && let Err(e) = store.record_entry_unit(&cache_key, unit)
-            {
+            let unit = args.get_codegen_opt("metadata").unwrap_or_default();
+            let package = registry_package(args.invocation_env());
+            if let Err(e) = store.record_entry_unit(&cache_key, unit, package.as_deref()) {
                 tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
             }
             // A large executable just stored is the next build's restore.
@@ -6763,6 +6763,19 @@ fn take_prestaged(
     strategy == link::LinkStrategy::Copy
         && cached_file.size >= crate::prestage::MIN_BYTES
         && crate::prestage::take(target_path, &cached_file.hash)
+}
+
+/// `<name>@<version>` of the registry package Cargo is compiling, for
+/// lockfile-aware eviction; `None` for a path or git package, or outside
+/// Cargo.
+pub(crate) fn registry_package(env: &crate::invocation::InvocationEnv) -> Option<String> {
+    let manifest_dir = env.var_os("CARGO_MANIFEST_DIR")?;
+    if !crate::cache_key::is_registry_package(Path::new(&manifest_dir)) {
+        return None;
+    }
+    let name = env.var("CARGO_PKG_NAME").ok()?;
+    let version = env.var("CARGO_PKG_VERSION").ok()?;
+    Some(format!("{name}@{version}"))
 }
 
 /// Whether a primary unit rooted at `workspace_root` owns the target it

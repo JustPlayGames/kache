@@ -121,6 +121,12 @@ pub struct EntryFeatures {
     /// an automatic sweep; always false for a sweep the user asked for.
     /// Eviction keeps it (kunobi-ninja/kache#1008).
     pub recently_imported: bool,
+    /// Built from a registry package version that no tracked checkout's
+    /// `Cargo.lock` lists any more, and idle a day or more
+    /// (`store::OUTDATED_MIN_IDLE_HOURS`). Size-pressure eviction takes these
+    /// first (kunobi-ninja/kache#2107). Only a size-pressure ranking judges
+    /// it; every other sweep sees `false`.
+    pub outdated: bool,
 }
 
 /// Ranks or filters eviction candidates. Pure: no I/O, no store mutation.
@@ -185,7 +191,16 @@ pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     (e.hit_count as f64 + 1.0) / (idle * size_mb)
 }
 
-/// Size-pressure eviction: rank every entry by [`size_pressure_score`].
+/// Outdated entries before all others ([`EntryFeatures::outdated`]): no
+/// checkout can ask for them until an old lockfile comes back. Every
+/// size-pressure ranking, live or shadow, starts with this, so a shadow
+/// differs from the live policy only by its own rule.
+fn outdated_first(a: &EntryFeatures, b: &EntryFeatures) -> Ordering {
+    b.outdated.cmp(&a.outdated)
+}
+
+/// Size-pressure eviction: outdated entries first, then every entry by
+/// [`size_pressure_score`].
 pub struct SizePressurePolicy;
 
 impl EvictionPolicy for SizePressurePolicy {
@@ -198,9 +213,11 @@ impl EvictionPolicy for SizePressurePolicy {
         // Total order: NaN cannot arise from the clamped score, but sort_by
         // demands a total comparator, so fall back to Equal rather than panic.
         ranked.sort_by(|a, b| {
-            size_pressure_score(a)
-                .partial_cmp(&size_pressure_score(b))
-                .unwrap_or(Ordering::Equal)
+            outdated_first(a, b).then_with(|| {
+                size_pressure_score(a)
+                    .partial_cmp(&size_pressure_score(b))
+                    .unwrap_or(Ordering::Equal)
+            })
         });
         ranked.into_iter().map(|e| e.key.clone()).collect()
     }
@@ -239,7 +256,9 @@ impl EvictionPolicy for SizePressureSparingYoungPolicy {
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
         let mut ranked: Vec<(f64, &EntryFeatures)> =
             candidates.iter().map(|e| (self.score(e), e)).collect();
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        ranked.sort_by(|a, b| {
+            outdated_first(a.1, b.1).then_with(|| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal))
+        });
         ranked.into_iter().map(|(_, e)| e.key.clone()).collect()
     }
 }
@@ -293,7 +312,9 @@ impl EvictionPolicy for SizePressureSparingFreshPolicy {
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
         let mut ranked: Vec<(f64, &EntryFeatures)> =
             candidates.iter().map(|e| (self.score(e), e)).collect();
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        ranked.sort_by(|a, b| {
+            outdated_first(a.1, b.1).then_with(|| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal))
+        });
         ranked.into_iter().map(|(_, e)| e.key.clone()).collect()
     }
 }
@@ -509,6 +530,7 @@ mod tests {
             shared_share_bytes: 0,
             recently_accessed: false,
             recently_imported: false,
+            outdated: false,
         }
     }
 
@@ -522,6 +544,50 @@ mod tests {
 
         let order = SizePressurePolicy.select(&[small_hot, big_stale]);
         assert_eq!(order, vec!["big", "small"]);
+    }
+
+    /// Every size-pressure ranking takes outdated entries first, then its own
+    /// score: the live policies and the shadow alike, so the shadow differs
+    /// only by its own rule. A tiny outdated entry still goes after a large
+    /// one, and a young slow one keeps its factor among the rest.
+    #[test]
+    fn size_pressure_rankings_take_outdated_entries_first_then_by_score() {
+        let hot_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("hot-outdated", 1 << 20, 50, 30.0)
+        };
+        let stale_current = feat("stale-current", 500 << 20, 0, 400.0);
+        let small_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("small-outdated", 1 << 10, 0, 30.0)
+        };
+        let young_slow = EntryFeatures {
+            compile_time_ms: YOUNG_MIN_COMPILE_MS,
+            ..feat("young-slow", 50 << 30, 0, 11.0)
+        };
+        let candidates = [young_slow, stale_current, hot_outdated, small_outdated];
+        let policies: [&dyn EvictionPolicy; 3] = [
+            &SizePressurePolicy,
+            &SizePressureSparingYoungPolicy { hours: 12 },
+            &SizePressureSparingFreshPolicy { young_hours: 12 },
+        ];
+        for policy in policies {
+            let order = policy.select(&candidates);
+            assert_eq!(
+                &order[..2],
+                ["hot-outdated", "small-outdated"],
+                "{}",
+                policy.name()
+            );
+        }
+        assert_eq!(
+            SizePressurePolicy.select(&candidates)[2..],
+            ["young-slow", "stale-current"]
+        );
+        assert_eq!(
+            SizePressureSparingYoungPolicy { hours: 12 }.select(&candidates)[2..],
+            ["stale-current", "young-slow"]
+        );
     }
 
     /// A just-accessed entry (idle ~0) and a zero-size entry must not produce a
@@ -801,6 +867,7 @@ mod tests {
                             shared_share_bytes: 0,
                             recently_accessed: false,
                             recently_imported: false,
+                            outdated: false,
                         },
                     )
                     .collect()

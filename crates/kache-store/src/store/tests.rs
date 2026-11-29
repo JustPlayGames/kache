@@ -738,7 +738,7 @@ fn a_current_generation_leaves_the_wal_empty() {
     let wal = dir.path().join("index.db-wal");
     assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
 
-    stamp_index_schema_generation(&db).unwrap();
+    stamp_index_schema_generation(&db, INDEX_SCHEMA_GENERATION).unwrap();
 
     assert_eq!(
         fs::metadata(&wal).unwrap().len(),
@@ -787,7 +787,7 @@ fn a_concurrent_upgrade_keeps_its_newer_generation() {
     let stamp = std::thread::spawn(move || {
         BLOCKED.with(|slot| *slot.borrow_mut() = Some(blocked));
         reader.busy_handler(Some(wait_for_writer)).unwrap();
-        stamp_index_schema_generation(&reader)
+        stamp_index_schema_generation(&reader, INDEX_SCHEMA_GENERATION)
     });
     waiting.recv_timeout(Duration::from_secs(10)).unwrap();
     upgrade.commit().unwrap();
@@ -903,6 +903,178 @@ fn opening_a_current_index_does_not_need_the_write_lock() {
     open_index_db(&path).unwrap();
 }
 
+/// An index stamped 17 by a release whose ALTER did not take (a busy index
+/// fails it as quietly as a duplicate column), or stamped back to 16 by an
+/// older release, gains `registry_package` at the next open.
+#[test]
+fn an_index_without_the_registry_package_column_gains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    for stamped in [INDEX_SCHEMA_GENERATION, 16] {
+        let db = open_index_db(&path).unwrap();
+        db.execute_batch("ALTER TABLE entries DROP COLUMN registry_package")
+            .unwrap();
+        db.pragma_update(None, "user_version", stamped).unwrap();
+        drop(db);
+
+        let db = open_index_db(&path).unwrap();
+        assert!(
+            has_registry_package_column(&db).unwrap(),
+            "stamped {stamped}"
+        );
+        let generation: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+    }
+}
+
+/// A workspace with a target kache tracks and a lockfile listing `packages`.
+fn tracked_checkout(store: &Store, root: &Path, name: &str, packages: &[(&str, &str)]) -> PathBuf {
+    let workspace = root.join(name);
+    let target = workspace.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    let lock: String = packages
+        .iter()
+        .map(|(name, version)| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n")
+        })
+        .collect();
+    std::fs::write(workspace.join("Cargo.lock"), lock).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    workspace
+}
+
+#[test]
+fn the_live_set_is_every_tracked_checkout_s_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    let off = store.live_registry_packages();
+    assert_eq!(off.packages, None, "nothing tracked");
+    assert_eq!(off.off.as_deref(), Some("no tracked checkout"));
+    tracked_checkout(&store, dir.path(), "main", &[("itoa", "1.0.11")]);
+    let branch = tracked_checkout(&store, dir.path(), "branch", &[("itoa", "1.0.10")]);
+    // A third checkout with the same lockfile is read once.
+    tracked_checkout(&store, dir.path(), "twin", &[("itoa", "1.0.11")]);
+    let live = store.live_registry_packages();
+    assert_eq!(live.lockfiles, 3);
+    let packages = live.packages.unwrap();
+    assert!(packages.contains("itoa@1.0.11") && packages.contains("itoa@1.0.10"));
+    // A deleted worktree no longer counts.
+    std::fs::remove_dir_all(&branch).unwrap();
+    let packages = store.live_registry_packages().packages.unwrap();
+    assert!(packages.contains("itoa@1.0.11") && !packages.contains("itoa@1.0.10"));
+    // A worktree being removed (its lockfile gone first) makes the set
+    // unknown, and says why.
+    let going = tracked_checkout(&store, dir.path(), "going", &[("serde", "1.0.0")]);
+    std::fs::remove_file(going.join("Cargo.lock")).unwrap();
+    let off = store.live_registry_packages();
+    assert_eq!(off.packages, None);
+    assert!(off.off.unwrap().starts_with("no Cargo.lock for "));
+    // Once its manifest is gone too it builds nothing: as if removed.
+    std::fs::remove_file(going.join("Cargo.toml")).unwrap();
+    let packages = store.live_registry_packages().packages.unwrap();
+    assert!(packages.contains("itoa@1.0.11") && !packages.contains("serde@1.0.0"));
+    std::fs::remove_dir_all(&going).unwrap();
+    // A checkout whose lockfile cannot be read makes the set unknown.
+    let broken = tracked_checkout(&store, dir.path(), "broken", &[("serde", "1.0.0")]);
+    std::fs::write(broken.join("Cargo.lock"), "not [ toml").unwrap();
+    let off = store.live_registry_packages();
+    assert_eq!(off.packages, None);
+    assert!(off.off.unwrap().ends_with("does not parse"));
+}
+
+/// A workspace this user cannot look into might be one whose lockfile
+/// lists the versions: the set is unknown, not smaller.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_workspace_makes_the_live_set_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    tracked_checkout(&store, dir.path(), "main", &[("itoa", "1.0.11")]);
+    let fenced = dir.path().join("fenced");
+    tracked_checkout(&store, &fenced, "theirs", &[("itoa", "1.0.10")]);
+    std::fs::set_permissions(&fenced, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&fenced).is_ok(); // root reads it anyway
+    let live = store.live_registry_packages();
+    std::fs::set_permissions(&fenced, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(live.packages, None);
+        assert!(live.off.unwrap().contains("unreadable"));
+    }
+}
+
+/// Only entries idle a day or more, built from a version no tracked
+/// lockfile lists, are outdated; only a size-pressure ranking judges them.
+#[test]
+fn an_entry_no_lockfile_lists_is_an_outdated_eviction_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    store
+        .db()
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, committed, last_accessed) VALUES
+                ('old', 'itoa', 1, datetime('now', '-2 days')),
+                ('old-but-used', 'itoa', 1, datetime('now', '-1 hours')),
+                ('new', 'itoa', 1, datetime('now', '-2 days')),
+                ('local', 'app', 1, datetime('now', '-2 days'));",
+        )
+        .unwrap();
+    store
+        .record_entry_unit("old", "u1", Some("itoa@1.0.10"))
+        .unwrap();
+    store
+        .record_entry_unit("old-but-used", "u1b", Some("itoa@1.0.9"))
+        .unwrap();
+    store
+        .record_entry_unit("new", "u2", Some("itoa@1.0.11"))
+        .unwrap();
+    store.record_entry_unit("local", "u3", None).unwrap();
+    let outdated = |store: &Store| -> Vec<String> {
+        let (candidates, live) = store
+            .eviction_candidates_ranking_outdated(SweepOrigin::Automatic)
+            .unwrap();
+        assert_eq!(live.entries_with_package, 3);
+        let mut keys: Vec<String> = candidates
+            .into_iter()
+            .filter(|entry| entry.outdated)
+            .map(|entry| entry.key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert!(
+        outdated(&store).is_empty(),
+        "unknown live set judges nothing"
+    );
+    tracked_checkout(
+        &store,
+        dir.path(),
+        "main",
+        &[("itoa", "1.0.11"), ("app", "0.1.0")],
+    );
+    assert_eq!(outdated(&store), vec!["old"]);
+    // Recording the unit again without a package keeps the package.
+    store.record_entry_unit("old", "u1", None).unwrap();
+    assert_eq!(outdated(&store), vec!["old"]);
+    // Other sweeps never judge it.
+    assert!(
+        store
+            .eviction_candidates()
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.outdated)
+    );
+}
+
 /// A put never learns its unit; the wrapper records it afterwards, and
 /// an empty unit leaves the row alone.
 #[test]
@@ -913,8 +1085,8 @@ fn record_entry_unit_updates_only_that_entry() {
         .db()
         .execute_batch("INSERT INTO entries (cache_key, crate_name) VALUES ('a', 'x'), ('b', 'x');")
         .unwrap();
-    store.record_entry_unit("a", "unit-a").unwrap();
-    store.record_entry_unit("b", "").unwrap();
+    store.record_entry_unit("a", "unit-a", None).unwrap();
+    store.record_entry_unit("b", "", None).unwrap();
     let units: Vec<(String, String)> = store
         .db()
         .prepare("SELECT cache_key, unit_id FROM entries ORDER BY cache_key")
@@ -6752,6 +6924,7 @@ fn tombstones_are_pruned_by_age_and_re_eviction_resets_the_record() {
         shared_share_bytes: 0,
         recently_accessed: false,
         recently_imported: false,
+        outdated: false,
     };
     store.record_tombstone(&features, "size-pressure", Some(("value-density", false)));
     assert_eq!(
@@ -13055,6 +13228,7 @@ fn shadow_only_victims_skip_what_the_sweep_protects() {
         shared_share_bytes: 0,
         recently_accessed: key == "recent",
         recently_imported: key == "imported",
+        outdated: false,
     };
     let all: Vec<_> = ["evicted", "durable", "held", "recent", "imported", "plain"]
         .into_iter()
@@ -17143,7 +17317,7 @@ fn read_only_store_serves_hits_and_writes_nothing() {
         "rebuild_index_from_store must be refused on a read-only store"
     );
     assert!(
-        ro.record_entry_unit("rokey1", "unit").is_err(),
+        ro.record_entry_unit("rokey1", "unit", None).is_err(),
         "record_entry_unit must be refused on a read-only store"
     );
     assert!(
@@ -19158,6 +19332,7 @@ fn check_staged_links(store: &Store, staged: &StagedPut, links: &[PathBuf]) -> C
         "warning: kept\n",
         3,
         "unit-of-staged",
+        Some("staged@1.0.0"),
         None,
     )
 }
@@ -19240,6 +19415,15 @@ fn handed_off_entries_register_together_once_the_index_is_free() {
             .unwrap(),
         "the unit is registered with the entry"
     );
+    let packages: i64 = store
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE registry_package = 'staged@1.0.0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(packages, 4, "the registry package is registered with the unit");
 }
 
 /// A batch the busy lock sends back keeps each entry's staged meta.json for
@@ -20094,6 +20278,7 @@ fn a_disk_recovery_pass_is_shadowed_for_the_bytes_it_removed() {
             &mut stop,
             &mut || false,
             &mut false,
+            false,
             false,
         )
         .unwrap();

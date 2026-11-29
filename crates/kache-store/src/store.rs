@@ -520,6 +520,8 @@ pub struct StagedPut {
     /// Cargo's `-C metadata` unit, registered with the entry; empty when
     /// the caller records it afterwards ([`ArtifactStore::record_entry_unit`]).
     unit: String,
+    /// `<name>@<version>` of the registry package, registered with the unit.
+    registry_package: Option<String>,
 }
 
 impl StagedPut {
@@ -590,9 +592,10 @@ impl CheckedHandoff {
         self.checked.is_ok()
     }
 
-    fn with_unit(mut self, unit: &str) -> Self {
+    fn with_unit(mut self, unit: &str, registry_package: Option<&str>) -> Self {
         if let Ok(staged) = &mut self.checked {
             staged.unit = unit.to_string();
+            staged.registry_package = registry_package.map(str::to_string);
         }
         self
     }
@@ -2960,6 +2963,7 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         && crate::file_hash::has_rule_columns(db)?
         && crate::cc_memo::has_shadowing_column(db)?
         && crate::cc_memo::has_header_macros_table(db)?
+        && has_registry_package_column(db)?
     {
         return Ok(());
     }
@@ -3040,6 +3044,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // hash, recorded after the put by the rustc wrapper; a row without one
     // stands for every unit of its crate name.
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN unit_id TEXT NOT NULL DEFAULT ''");
+    // `<name>@<version>` of the registry package a Rust entry was compiled
+    // from, recorded with `unit_id`; NULL for anything else. Size-pressure
+    // eviction takes entries no tracked checkout's lockfile lists first.
+    let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN registry_package TEXT");
     // When the remote delivered this entry, in unix seconds; NULL for an
     // entry this machine built. Automatic eviction keeps recent imports
     // (kunobi-ninja/kache#1008, see [`IMPORT_PIN`]).
@@ -3124,11 +3132,31 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         .execute_batch("ALTER TABLE target_roots ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0");
 
     crate::file_hash::ensure_file_hash_cache_schema(db)?;
-    stamp_index_schema_generation(db)
+    // Each ALTER above ignores its error, a busy index's as well as a
+    // duplicate column's. Without the column this open stamps the generation
+    // before it, so the next open runs the DDL again instead of trusting 17.
+    let generation = if has_registry_package_column(db)? {
+        INDEX_SCHEMA_GENERATION
+    } else {
+        INDEX_SCHEMA_GENERATION - 1
+    };
+    stamp_index_schema_generation(db, generation)
 }
 
-/// Stamp [`INDEX_SCHEMA_GENERATION`] after the DDL, unless the index already
-/// carries it or a higher one.
+/// Whether `entries.registry_package` (generation 17) exists. An older
+/// release stamps its own generation back and a failed ALTER leaves it out,
+/// so the open checks the column as well as the number.
+fn has_registry_package_column(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')
+                        WHERE name = 'registry_package')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Stamp `generation` ([`INDEX_SCHEMA_GENERATION`] once every statement took)
+/// after the DDL, unless the index already carries it or a higher one.
 ///
 /// The generation read at the top of [`initialize_db`] can be stale by now: a
 /// newer release may have run its own DDL and stamped its number while ours
@@ -3136,11 +3164,11 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
 /// (`BEGIN IMMEDIATE`) until it commits, and writes only when that number is
 /// lower than ours. On a current index nothing is written, so the WAL does
 /// not grow.
-fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
+fn stamp_index_schema_generation(db: &Connection, generation: i64) -> rusqlite::Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    let generation: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if generation < INDEX_SCHEMA_GENERATION {
-        tx.pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION)?;
+    let stamped: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if stamped < generation {
+        tx.pragma_update(None, "user_version", generation)?;
     }
     tx.commit()
 }
@@ -3176,11 +3204,90 @@ fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
 /// 15: `cc_preprocess_memos.shadowing`. An older release stamps 14 back, so
 ///    the open also checks for the column.
 /// 16: `cc_header_macros`, checked for the same reason.
+/// 17: `entries.registry_package`, for lockfile-aware eviction order;
+///    checked for the same reason.
 ///
 /// A release that finds a higher number leaves it (and skips the DDL): the
 /// stamp only ever goes up. Releases before this rule stamp their own number
 /// back, so a newer one runs its DDL once more after such an open.
-const INDEX_SCHEMA_GENERATION: i64 = 16;
+const INDEX_SCHEMA_GENERATION: i64 = 17;
+
+/// Idle hours from which an entry no tracked lockfile lists counts as
+/// outdated for size-pressure eviction (fork rule over kunobi-ninja/kache#2107).
+///
+/// A tracked target does not always name the workspace whose lockfile its
+/// build read: on the build machine (2026-11-29) a checkout's
+/// `target/lore-server` was tracked under `vendor/lore-storage`, which
+/// resolves to the checkout's own `Cargo.lock`, and 146 of lore-server's
+/// registry versions are only in `vendor/lore-server/Cargo.lock`; a
+/// `vendor/gpui-base` build shares the checkout's target with 110 versions of
+/// its own. Such entries would go first in every sweep. An entry used within
+/// a day is in use whatever the lockfiles say, so only colder ones go first.
+pub const OUTDATED_MIN_IDLE_HOURS: f64 = 24.0;
+
+/// The registry packages tracked checkouts' lockfiles list
+/// ([`ArtifactStore::live_registry_packages`]).
+#[derive(Debug, Clone, Default)]
+pub struct LiveRegistryPackages {
+    /// Every `<name>@<version>` listed; `None` when it cannot be told.
+    pub packages: Option<std::collections::HashSet<String>>,
+    /// Distinct lockfiles read.
+    pub lockfiles: usize,
+    /// Time spent finding and reading them.
+    pub elapsed: Duration,
+    /// Why the set is unknown, for the sweep's log line.
+    pub off: Option<String>,
+    /// Candidates that carry a package, judged or not
+    /// ([`ArtifactStore::eviction_candidates_ranking_outdated`]).
+    pub entries_with_package: usize,
+}
+
+/// One line per size-pressure ranking: how many entries go first as
+/// outdated and from what, or why none do.
+fn log_outdated_ranking(
+    candidates: &[crate::eviction::EntryFeatures],
+    live: &LiveRegistryPackages,
+) {
+    let ms = live.elapsed.as_millis();
+    let with_package = live.entries_with_package;
+    if let Some(reason) = &live.off {
+        tracing::info!(
+            "gc: outdated ranking off ({reason}) after {ms} ms; {with_package} entries carry a \
+             registry package"
+        );
+        return;
+    }
+    let (count, bytes) = candidates
+        .iter()
+        .filter(|entry| entry.outdated)
+        .fold((0usize, 0i64), |(count, bytes), entry| {
+            (count + 1, bytes.saturating_add(entry.size))
+        });
+    tracing::info!(
+        "gc: {count} outdated entries ({:.1} GiB) ranked first; live set of {} packages from {} \
+         lockfiles in {ms} ms; {with_package} entries carry a registry package",
+        bytes as f64 / (1u64 << 30) as f64,
+        live.packages.as_ref().map_or(0, |packages| packages.len()),
+        live.lockfiles,
+    );
+}
+
+/// Each `<name>@<version>` a `Cargo.lock` lists; `None` when it does not
+/// parse or lists nothing.
+fn locked_packages(lockfile: &str) -> Option<Vec<String>> {
+    let lock = lockfile.parse::<toml::Table>().ok()?;
+    let packages: Vec<String> = lock
+        .get("package")?
+        .as_array()?
+        .iter()
+        .filter_map(|package| {
+            let name = package.get("name")?.as_str()?;
+            let version = package.get("version")?.as_str()?;
+            Some(format!("{name}@{version}"))
+        })
+        .collect();
+    (!packages.is_empty()).then_some(packages)
+}
 
 /// What [`ArtifactStore::adopt_legacy_entry`] did for one entry.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -4894,10 +5001,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let inserted = sp.execute(
                 "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, \
                      num_features, size, content_hash, compile_time_ms, key_schema, committed, \
-                     durable, compile_time_backfilled, unit_id, rustc_version) \
+                     durable, compile_time_backfilled, unit_id, rustc_version, \
+                     registry_package) \
                  SELECT ?1, crate_name, crate_type, profile, num_features, size, content_hash, \
                      compile_time_ms, ?2, 1, durable, compile_time_backfilled, unit_id, \
-                     rustc_version \
+                     rustc_version, registry_package \
                  FROM entries WHERE cache_key = ?3 AND committed = 1",
                 params![
                     request.cache_key,
@@ -5432,6 +5540,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             "",
+            None,
             rustc_version,
         );
         match self.register_batch(vec![checked], RegistrationWait::Patient) {
@@ -5473,6 +5582,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         unit: &str,
+        registry_package: Option<&str>,
         rustc_version: Option<&str>,
     ) -> CheckedHandoff {
         if let Err(error) = self.refuse_write("store an entry") {
@@ -5538,7 +5648,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             error,
             changed: None,
         }))
-        .with_unit(unit)
+        .with_unit(unit, registry_package)
     }
 
     /// Register checked hand-offs ([`Self::check_staged_handed_off`]) in one
@@ -6068,6 +6178,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             result,
             seed_outputs,
             unit: String::new(),
+            registry_package: None,
         })
     }
 
@@ -6184,8 +6295,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             .context("writing entry metadata")?;
         }
         conn.execute(
-            "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, compile_time_backfilled, unit_id, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 1, ?11, ?12)",
-            params![cache_key, staged.meta.crate_name, staged.crate_type_str, staged.meta.profile, staged.num_features, staged.total_size as i64, staged.content_hash, staged.meta.compile_time_ms as i64, kache_format::CACHE_KEY_VERSION, false, staged.unit, staged.meta.rustc_version],
+            "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, compile_time_backfilled, unit_id, rustc_version, registry_package) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 1, ?11, ?12, ?13)",
+            params![cache_key, staged.meta.crate_name, staged.crate_type_str, staged.meta.profile, staged.num_features, staged.total_size as i64, staged.content_hash, staged.meta.compile_time_ms as i64, kache_format::CACHE_KEY_VERSION, false, staged.unit, staged.meta.rustc_version, staged.registry_package],
         )?;
         Ok(())
     }
@@ -8100,16 +8211,119 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// `-C metadata` hash. Every cache key folds that hash in, so a store
     /// with no row for (crate name, unit) holds no key the unit can produce;
     /// the crate-presence probe behind deferred discovery reads it.
-    pub fn record_entry_unit(&self, cache_key: &str, unit: &str) -> Result<()> {
+    ///
+    /// `registry_package` is `<name>@<version>` when the unit was compiled
+    /// from a registry package, for [`Self::eviction_candidates_ranking_outdated`].
+    /// An empty unit or no package leaves that column as it is.
+    pub fn record_entry_unit(
+        &self,
+        cache_key: &str,
+        unit: &str,
+        registry_package: Option<&str>,
+    ) -> Result<()> {
         self.refuse_write("record a unit")?;
-        if unit.is_empty() {
-            return Ok(());
+        match registry_package {
+            None if unit.is_empty() => {}
+            // Without a package the statement names no generation-17 column.
+            None => {
+                self.db().execute(
+                    "UPDATE entries SET unit_id = ?2 WHERE cache_key = ?1",
+                    params![cache_key, unit],
+                )?;
+            }
+            Some(package) => {
+                self.db().execute(
+                    "UPDATE entries
+                        SET unit_id = CASE WHEN ?2 = '' THEN unit_id ELSE ?2 END,
+                            registry_package = ?3
+                      WHERE cache_key = ?1",
+                    params![cache_key, unit, package],
+                )?;
+            }
         }
-        self.db().execute(
-            "UPDATE entries SET unit_id = ?2 WHERE cache_key = ?1",
-            params![cache_key, unit],
-        )?;
         Ok(())
+    }
+
+    /// Every `<name>@<version>` the `Cargo.lock` of a tracked checkout lists:
+    /// the registry packages a build here can still ask for. Unknown
+    /// ([`LiveRegistryPackages::off`]) when no checkout is tracked, or one
+    /// whose workspace still has its `Cargo.toml` has no lockfile that reads, or a
+    /// workspace cannot be looked at; nothing is then outdated. Reads no
+    /// lockfile twice: ~30 checkouts of one repository share a few contents.
+    pub fn live_registry_packages(&self) -> LiveRegistryPackages {
+        let started = std::time::Instant::now();
+        let off = |reason: String| LiveRegistryPackages {
+            packages: None,
+            lockfiles: 0,
+            elapsed: started.elapsed(),
+            off: Some(reason),
+            entries_with_package: 0,
+        };
+        let roots = match self.tracked_target_roots(0) {
+            Ok(roots) => roots,
+            Err(error) => return off(format!("tracked targets unreadable: {error:#}")),
+        };
+        let mut live = std::collections::HashSet::new();
+        let mut lockfiles = std::collections::HashSet::new();
+        let mut contents = std::collections::HashSet::new();
+        for root in &roots {
+            match fs::metadata(&root.workspace_root) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return off(format!(
+                        "workspace {} unreadable: {error}",
+                        root.workspace_root.display()
+                    ));
+                }
+            }
+            let Some(lockfile) = root
+                .workspace_root
+                .ancestors()
+                .map(|dir| dir.join("Cargo.lock"))
+                .find(|path| path.is_file())
+            else {
+                // A folder left without a manifest (a worktree emptied or
+                // half removed) builds nothing any more: as if gone.
+                let manifest = root.workspace_root.join("Cargo.toml");
+                match manifest.try_exists() {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        return off(format!("{} unreadable: {error}", manifest.display()));
+                    }
+                }
+                return off(format!(
+                    "no Cargo.lock for {}",
+                    root.workspace_root.display()
+                ));
+            };
+            if !lockfiles.insert(lockfile.clone()) {
+                continue;
+            }
+            let text = match fs::read_to_string(&lockfile) {
+                Ok(text) => text,
+                Err(error) => return off(format!("{} unreadable: {error}", lockfile.display())),
+            };
+            if !contents.insert(blake3::hash(text.as_bytes())) {
+                continue;
+            }
+            let Some(packages) = locked_packages(&text) else {
+                return off(format!("{} does not parse", lockfile.display()));
+            };
+            live.extend(packages);
+        }
+        if lockfiles.is_empty() {
+            return off("no tracked checkout".to_string());
+        }
+        LiveRegistryPackages {
+            packages: Some(live),
+            lockfiles: lockfiles.len(),
+            elapsed: started.elapsed(),
+            off: None,
+            entries_with_package: 0,
+        }
     }
 
     /// Remember an incremental compilation directory seen by the wrapper.
@@ -8611,6 +8825,33 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         origin: SweepOrigin,
     ) -> Result<Vec<crate::eviction::EntryFeatures>> {
+        Ok(self.eviction_candidates_with(origin, false, None)?.0)
+    }
+
+    /// [`Self::eviction_candidates_for`] for a size-pressure sweep: an entry
+    /// is [`outdated`](crate::eviction::EntryFeatures::outdated) when no
+    /// tracked checkout's `Cargo.lock` lists its registry package and it has
+    /// been idle [`OUTDATED_MIN_IDLE_HOURS`] or more. The lockfiles are read
+    /// before the index is.
+    pub fn eviction_candidates_ranking_outdated(
+        &self,
+        origin: SweepOrigin,
+    ) -> Result<(Vec<crate::eviction::EntryFeatures>, LiveRegistryPackages)> {
+        let mut live = self.live_registry_packages();
+        let (candidates, with_package) =
+            self.eviction_candidates_with(origin, true, live.packages.as_ref())?;
+        live.entries_with_package = with_package;
+        Ok((candidates, live))
+    }
+
+    /// `read_package`: name the generation-17 column (a size-pressure
+    /// ranking only); `live`: judge each entry's package against it.
+    fn eviction_candidates_with(
+        &self,
+        origin: SweepOrigin,
+        read_package: bool,
+        live: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(Vec<crate::eviction::EntryFeatures>, usize)> {
         #[cfg(any(test, feature = "test-support"))]
         slow_eviction_scan_for_test(&self.config.cache_dir);
         let db = self.db();
@@ -8631,10 +8872,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     EXISTS(SELECT 1 FROM entry_blobs eb2
                             WHERE eb2.cache_key = entries.cache_key),
                     last_accessed >= datetime('now', ?1),
-                    COALESCE(imported_at >= unixepoch() - ?2, 0)
+                    COALESCE(imported_at >= unixepoch() - ?2, 0),
+                    {package}
              FROM entries",
             stale = stale_key_schema_sql(),
+            package = if read_package {
+                "registry_package"
+            } else {
+                "NULL"
+            },
         ))?;
+        let mut with_package = 0usize;
         let rows = stmt
             .query_map(
                 params![
@@ -8653,6 +8901,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     } else {
                         None
                     };
+                    let idle_hours = row.get::<_, Option<f64>>(5)?.unwrap_or(0.0);
+                    let package = row.get::<_, Option<String>>(12)?;
+                    with_package += usize::from(package.is_some());
+                    let outdated = match (live, package) {
+                        (Some(live), Some(package)) => {
+                            idle_hours >= OUTDATED_MIN_IDLE_HOURS && !live.contains(&package)
+                        }
+                        _ => false,
+                    };
                     Ok(crate::eviction::EntryFeatures {
                         key: row.get(0)?,
                         size: row.get(1)?,
@@ -8662,17 +8919,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         // NULL/unparseable timestamps yield NULL from julianday();
                         // treat those as "just accessed" so a malformed row is
                         // never evicted ahead of a genuinely stale one.
-                        idle_hours: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                        idle_hours,
                         compile_time_ms: row.get(6)?,
                         reclaimable_bytes,
                         shared_share_bytes: row.get(8)?,
                         recently_accessed: row.get(10)?,
                         recently_imported: row.get(11)?,
+                        outdated,
                     })
                 },
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok((rows, with_package))
     }
 
     /// Cache keys whose local payload backs a durable upload intent.
@@ -9074,6 +9332,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &mut || false,
             &mut false,
             false,
+            false,
         )
     }
 
@@ -9089,8 +9348,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         short_of_space: &mut dyn FnMut() -> bool,
         rank_again: &mut bool,
         shadow_after_walk: bool,
+        rank_outdated: bool,
     ) -> Result<GcStats> {
-        let candidates = self.eviction_candidates_for(origin)?;
+        let candidates = if rank_outdated {
+            let (candidates, live) = self.eviction_candidates_ranking_outdated(origin)?;
+            log_outdated_ranking(&candidates, &live);
+            candidates
+        } else {
+            self.eviction_candidates_for(origin)?
+        };
         let order = policy.select(&candidates);
         if order.is_empty() {
             return Ok(GcStats::default());
@@ -9423,6 +9689,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 // A pass on a short disk walks without the up-front probe,
                 // so its shadow ranks after it.
                 true,
+                // Size pressure takes outdated registry versions first
+                // (kunobi-ninja/kache#2107), unless the disk is short: that
+                // pass removes as it walks, for a time budget, and many small
+                // outdated entries would spend it freeing little.
+                held_probe != HeldProbe::PerEntry,
             )?;
             stats.add(&pass);
             if !rank_again {
@@ -9458,6 +9729,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &mut || false,
             &mut false,
             true,
+            // A disk recovery pass removes for at most a minute: it ranks by
+            // score alone, so many small outdated entries never go before
+            // the large cold ones that free the disk.
+            false,
         )
     }
 

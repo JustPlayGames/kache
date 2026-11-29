@@ -55,6 +55,11 @@ pub struct RustcPublish {
     /// Cargo's `-C metadata` unit, recorded with the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// `<name>@<version>` of the registry package compiled, recorded with
+    /// the unit for lockfile-aware eviction. Absent from older wrappers'
+    /// requests and ignored by older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_package: Option<String>,
     /// The compiler's identity (`1.99.0 (abc 2026-01-01)`), recorded with the
     /// entry for compiler-version cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]

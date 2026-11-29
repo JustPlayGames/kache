@@ -15845,3 +15845,36 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
         assert!(!skips_uncached_executable(args, false), "{:?}", args.emit);
     }
 }
+
+#[test]
+fn only_a_registry_package_names_its_version_for_eviction() {
+    let env = |manifest: &str| {
+        crate::invocation::InvocationEnv::from_parts(
+            [
+                ("CARGO_MANIFEST_DIR", manifest),
+                ("CARGO_PKG_NAME", "itoa"),
+                ("CARGO_PKG_VERSION", "1.0.11"),
+            ],
+            None,
+            None,
+            std::env::temp_dir(),
+        )
+    };
+    let registry = "/h/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/itoa-1.0.11";
+    assert_eq!(
+        registry_package(&env(registry)).as_deref(),
+        Some("itoa@1.0.11")
+    );
+    assert_eq!(registry_package(&env("/work/itoa")), None);
+    assert_eq!(
+        registry_package(&env("/h/.cargo/git/checkouts/itoa-1/abc")),
+        None
+    );
+    let unnamed = crate::invocation::InvocationEnv::from_parts(
+        [("CARGO_MANIFEST_DIR", registry)],
+        None,
+        None,
+        std::env::temp_dir(),
+    );
+    assert_eq!(registry_package(&unnamed), None);
+}
