@@ -875,6 +875,48 @@ fn hand_offs_queued_on_a_busy_index_commit_in_one_transaction() {
     );
 }
 
+/// A batch the index keeps busy past the first 20 s waits once more instead
+/// of failing: a write lock held 28 s, as one slow write on an index the
+/// page cache had dropped held it on a busy shared store, still lets every
+/// entry commit, and no event carries a store error.
+#[test]
+fn a_batch_held_past_its_first_wait_still_commits() {
+    const COUNT: usize = 3;
+    let (_root, compiled) = compiled_many(COUNT);
+    crate::test_support::on_a_runtime_of_its_own(
+        crate::test_support::Flavor::MultiThread(4),
+        async {
+            let config = &compiled[0].config;
+            let mut daemon = PendingDaemon::listen_queueing(config, 64);
+
+            let (let_go, _, holder) = hold_index_lock_until_let_go(config);
+            // The worker first, so the batch's clock starts at the first
+            // hand-off and the hold below outlasts its first 20 s.
+            let worker = daemon.start_worker();
+            for one in &compiled {
+                let (outcome, lock, _) = hand_off_now(one);
+                assert!(matches!(outcome, RustcStore::HandedOff));
+                assert!(lock.is_none());
+            }
+            tokio::time::sleep(Duration::from_secs(28)).await;
+            let_go.send(()).unwrap();
+            tokio::task::block_in_place(|| holder.join().unwrap());
+            daemon.drain(worker).await;
+
+            let store = Store::open(config).unwrap();
+            for one in &compiled {
+                assert!(store.get(&one.key).unwrap().is_some(), "committed");
+            }
+            let events = raw_events(config);
+            assert_eq!(events.len(), COUNT);
+            for event in &events {
+                assert_eq!(event["store_error"], serde_json::Value::Null, "{event}");
+            }
+            assert_eq!(handoff_requests(config), 0, "no snapshot is left");
+        },
+    );
+}
+
 /// An output rewritten in place after its wrapper returned costs its own
 /// entry only: the rest of the batch commits, and the changed blob is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

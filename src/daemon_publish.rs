@@ -689,9 +689,40 @@ pub(crate) const PUBLISH_BATCH_MAX: usize = PUBLISH_QUEUE_CAPACITY;
 /// takes in the hand-offs that queued meanwhile and asks again.
 const BATCH_LOCK_POLL: Duration = Duration::from_millis(20);
 
-/// How long a batch waits for the index's write lock in all before its
-/// entries fail: a put's wait (four busy timeouts of 5 s).
+/// How long a batch waits for the index's write lock before it says so and
+/// waits that long once more: a put's wait (four busy timeouts of 5 s).
 const BATCH_LOCK_PATIENCE: Duration = Duration::from_secs(20);
+
+/// How long a batch waits for the index's write lock in all before its
+/// entries fail: [`BATCH_LOCK_PATIENCE`] twice. The holds that failed whole
+/// batches on a busy shared store (one write of 22-34 s on an index the page
+/// cache had dropped) ended 2-9 s after the batch gave up at 20 s, and each
+/// entry lost there is a compile again later. Peers waiting on a held key
+/// wait for its lock far longer than this, and the queue keeps taking
+/// hand-offs into the batch meanwhile.
+const BATCH_LOCK_GIVE_UP: Duration = Duration::from_secs(40);
+
+/// What a batch the index refused does next, `elapsed` after it began and
+/// having `said` already that it waits once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterBusy {
+    /// Ask for the lock again.
+    AskAgain,
+    /// Say that the batch waits once more, then ask again.
+    WaitOnceMore,
+    /// Fail the batch's entries.
+    GiveUp,
+}
+
+fn after_busy(elapsed: Duration, said: bool) -> AfterBusy {
+    if elapsed >= BATCH_LOCK_GIVE_UP {
+        AfterBusy::GiveUp
+    } else if elapsed >= BATCH_LOCK_PATIENCE && !said {
+        AfterBusy::WaitOnceMore
+    } else {
+        AfterBusy::AskAgain
+    }
+}
 
 /// Register `first` and every staged rustc entry queued behind it in one
 /// transaction, log their events and release what the jobs held. Returns a
@@ -718,6 +749,7 @@ fn publish_staged_batch(
     take_staged(store, first, &mut jobs, &mut batch);
     // The batch's short tries wait in one place in line for the lock.
     let place = store.hold_index_place();
+    let mut said = false;
     let results = loop {
         while held_back.is_none() && jobs.len() < PUBLISH_BATCH_MAX {
             match rx.try_recv() {
@@ -727,20 +759,40 @@ fn publish_staged_batch(
             }
         }
         match store.register_handed_off_batch(batch, BATCH_LOCK_POLL) {
-            crate::store::BatchAttempt::Registered(results) => break results,
-            crate::store::BatchAttempt::Busy(back) if started.elapsed() < BATCH_LOCK_PATIENCE => {
-                batch = back;
+            crate::store::BatchAttempt::Registered(results) => {
+                if said {
+                    tracing::info!(
+                        entries = results.iter().filter(|result| result.is_ok()).count(),
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "a batch the index had kept busy registered on its second wait"
+                    );
+                }
+                break results;
             }
-            crate::store::BatchAttempt::Busy(back) => {
-                break back
-                    .iter()
-                    .map(|_| {
-                        Err(anyhow::anyhow!(
-                            "the index stayed busy for {BATCH_LOCK_PATIENCE:?}"
-                        ))
-                    })
-                    .collect();
-            }
+            crate::store::BatchAttempt::Busy(back) => match after_busy(started.elapsed(), said) {
+                AfterBusy::AskAgain => batch = back,
+                AfterBusy::WaitOnceMore => {
+                    // Not the failure's words: the logs' readers count
+                    // those as entries lost.
+                    tracing::info!(
+                        entries = back.len(),
+                        "the index has been busy for {BATCH_LOCK_PATIENCE:?}; the batch waits \
+                         once more"
+                    );
+                    said = true;
+                    batch = back;
+                }
+                AfterBusy::GiveUp => {
+                    break back
+                        .iter()
+                        .map(|_| {
+                            Err(anyhow::anyhow!(
+                                "the index stayed busy for {BATCH_LOCK_GIVE_UP:?}"
+                            ))
+                        })
+                        .collect();
+                }
+            },
         }
     };
     drop(place);
@@ -1471,6 +1523,18 @@ pub(crate) fn remove_handoff_files(files: &[HandoffFile]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_batch_waits_once_more_then_gives_up() {
+        let second = Duration::from_secs(1);
+        assert_eq!(after_busy(BATCH_LOCK_PATIENCE - second, false), AfterBusy::AskAgain);
+        assert_eq!(after_busy(BATCH_LOCK_PATIENCE, false), AfterBusy::WaitOnceMore);
+        assert_eq!(after_busy(BATCH_LOCK_PATIENCE, true), AfterBusy::AskAgain);
+        assert_eq!(after_busy(BATCH_LOCK_GIVE_UP - second, true), AfterBusy::AskAgain);
+        assert_eq!(after_busy(BATCH_LOCK_GIVE_UP, true), AfterBusy::GiveUp);
+        // A wait that never got to say so (one long attempt) still ends.
+        assert_eq!(after_busy(BATCH_LOCK_GIVE_UP, false), AfterBusy::GiveUp);
+    }
 
     #[test]
     fn a_request_is_abandoned_exactly_one_grace_after_its_last_change() {
