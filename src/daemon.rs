@@ -8803,9 +8803,7 @@ async fn server_main(
     }
 
     let first_gc = first_periodic_gc_delay(
-        crate::report::read_gc_stats(&daemon.config.cache_dir)
-            .and_then(|stats| kache_protocol::time::parse_rfc3339(&stats.last_run))
-            .map(std::time::SystemTime::from),
+        crate::report::last_housekeeping_run(&daemon.config.cache_dir),
         std::time::SystemTime::now(),
     );
     let gc_handle = tokio::spawn(async move {
@@ -9454,8 +9452,10 @@ fn spawn_free_space_watch(daemon: Arc<Daemon>, period: Duration) -> tokio::task:
 /// stores give up as "database is locked".
 const STARTUP_GC_DELAY: Duration = Duration::from_secs(5 * 60);
 
-/// When a started daemon first sweeps: when the last sweep, by any daemon on
-/// this store, is [`PERIODIC_GC_INTERVAL`] old, and never sooner than
+/// When a started daemon first sweeps: when the last sweep that did
+/// housekeeping, by any daemon on this store or `kache gc`, is
+/// [`PERIODIC_GC_INTERVAL`] old ([`crate::report::last_housekeeping_run`]:
+/// size sweeps between do not count), and never sooner than
 /// [`STARTUP_GC_DELAY`]. Without a record (or one from the future, a clock
 /// step) the sweep is due.
 fn first_periodic_gc_delay(

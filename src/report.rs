@@ -76,12 +76,34 @@ pub struct GcStatsPersisted {
 
 pub(crate) const GC_STATS_FILE: &str = "gc_stats.json";
 
+/// `gc_housekeeping.json`: the last GC run that did housekeeping (the
+/// daemon's timed sweep, or `kache gc`), in `gc_stats.json`'s format.
+/// `gc_stats.json` keeps whichever run came last, and a size sweep, which
+/// does no housekeeping, comes every few minutes on a busy store: a started
+/// daemon that timed its first sweep from it put that sweep six hours after
+/// its start, so daemons restarted more often than that never swept, and
+/// the store went days without its housekeeping.
+pub(crate) const HOUSEKEEPING_STATS_FILE: &str = "gc_housekeeping.json";
+
 /// Read `cache_dir/gc_stats.json`, or `None` when it is absent. A file that
 /// does not parse also reads as `None`, with a warning, so a damaged record
 /// does not pass silently.
 pub(crate) fn read_gc_stats(cache_dir: &Path) -> Option<GcStatsPersisted> {
-    let path = cache_dir.join(GC_STATS_FILE);
-    let content = std::fs::read_to_string(&path).ok()?;
+    read_stats_file(&cache_dir.join(GC_STATS_FILE))
+}
+
+/// When the last run that did housekeeping ended: `gc_housekeeping.json`,
+/// else `gc_stats.json` when its run did housekeeping (a record from before
+/// the first file existed), else `None`.
+pub(crate) fn last_housekeeping_run(cache_dir: &Path) -> Option<std::time::SystemTime> {
+    let stats = read_stats_file(&cache_dir.join(HOUSEKEEPING_STATS_FILE)).or_else(|| {
+        read_gc_stats(cache_dir).filter(|stats| stats.key_locks_removed.is_some())
+    })?;
+    kache_protocol::time::parse_rfc3339(&stats.last_run).map(std::time::SystemTime::from)
+}
+
+fn read_stats_file(path: &Path) -> Option<GcStatsPersisted> {
+    let content = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&content) {
         Ok(stats) => Some(stats),
         Err(e) => {
@@ -243,7 +265,12 @@ pub(crate) fn write_last_gc_run(
         file_hashes_gone_pruned: stats.housekeeping.map(|h| h.file_hashes_gone_pruned),
     };
     let json = serde_json::to_string_pretty(&persisted)?;
-    kache_store::atomic::atomic_replace(&cache_dir.join(GC_STATS_FILE), json.as_bytes())
+    kache_store::atomic::atomic_replace(&cache_dir.join(GC_STATS_FILE), json.as_bytes())?;
+    if stats.housekeeping.is_some() {
+        let path = cache_dir.join(HOUSEKEEPING_STATS_FILE);
+        kache_store::atomic::atomic_replace(&path, json.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Schema of one line in `cache_dir/telemetry/sessions.jsonl`.

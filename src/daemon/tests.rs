@@ -20574,6 +20574,52 @@ fn a_started_daemon_sweeps_when_the_last_sweep_is_due_and_never_at_once() {
     );
 }
 
+/// A size sweep does no housekeeping, so it must not put off the timed sweep
+/// that does: with size sweeps every few minutes and daemons restarted every
+/// few hours, the store went 2.8 days without housekeeping (11-27..11-30).
+#[test]
+fn a_size_sweep_does_not_put_off_the_first_housekeeping_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path();
+    let first = |cache_dir: &Path| {
+        first_periodic_gc_delay(
+            crate::report::last_housekeeping_run(cache_dir),
+            std::time::SystemTime::now(),
+        )
+    };
+    let recent = PERIODIC_GC_INTERVAL - Duration::from_secs(60);
+    let size_only = crate::store::GcStats {
+        entries_evicted: 3,
+        ..Default::default()
+    };
+    let swept = crate::store::GcStats {
+        housekeeping: Some(crate::store::HousekeepingStats::default()),
+        ..Default::default()
+    };
+    // Size sweeps alone: no housekeeping on record, so it is due at the start delay.
+    crate::report::write_last_gc_run(cache_dir, "auto", &size_only).unwrap();
+    assert_eq!(
+        first(cache_dir),
+        STARTUP_GC_DELAY,
+        "a size sweep postponed housekeeping"
+    );
+    // A housekeeping run, then a size sweep: the housekeeping run sets the time.
+    crate::report::write_last_gc_run(cache_dir, "daemon", &swept).unwrap();
+    crate::report::write_last_gc_run(cache_dir, "auto", &size_only).unwrap();
+    assert!(
+        first(cache_dir) > recent,
+        "a recent housekeeping run is not repeated"
+    );
+    // A record from before gc_housekeeping.json: gc_stats.json counts only
+    // when its run did housekeeping.
+    let own_file = cache_dir.join(crate::report::HOUSEKEEPING_STATS_FILE);
+    std::fs::remove_file(&own_file).unwrap();
+    assert_eq!(first(cache_dir), STARTUP_GC_DELAY);
+    crate::report::write_last_gc_run(cache_dir, "daemon", &swept).unwrap();
+    std::fs::remove_file(&own_file).unwrap();
+    assert!(first(cache_dir) > recent);
+}
+
 /// Cargo waits for the target-info probe until a seeding has memoised what
 /// it placed. On a busy journal the index's commit took 0.3-0.6 s of that
 /// wait, so a store that can hand rows to the daemon hands them over at
