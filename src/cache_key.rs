@@ -3628,10 +3628,13 @@ fn predicted_key_inputs(
         None
     };
     let identity = rustc_prediction_identity(args).ok_or(Rejection::Disabled)?;
-    let shared = rustc_shared_prediction_identity(args);
     // Filled when the record came from the remote, so a record that checks
-    // out is kept here and not asked for again.
-    let mut from_remote = None;
+    // out is kept here and not asked for again. The shared identity is
+    // computed only once this checkout's row is passed over (upstream #2103):
+    // a local hit skips normalizing the arguments and environment for it.
+    // The lookup order stays this checkout's row, the shared row, the
+    // remote's, then another Cargo home's.
+    let mut from_remote: Option<String> = None;
     // This checkout's row made under another tree (another commit checked
     // out here, an edit since) is passed over, not the end of the lookup:
     // the shared row and another checkout's row are tried as if it were
@@ -3646,12 +3649,13 @@ fn predicted_key_inputs(
     };
     let local = local.filter(|_| !stale_local);
     let Some(record) = local
-        .or_else(|| file_hasher.input_prediction(shared.as_deref()?))
         .or_else(|| {
-            let shared = shared.as_deref()?;
-            let record = remote_plain_row(shared, &registry_src_of(args, &vars)?)?;
-            from_remote = Some(shared);
-            Some(record)
+            let shared = rustc_shared_prediction_identity(args)?;
+            file_hasher.input_prediction(&shared).or_else(|| {
+                let record = remote_plain_row(&shared, &registry_src_of(args, &vars)?)?;
+                from_remote = Some(shared);
+                Some(record)
+            })
         })
         .or_else(|| {
             // Another Cargo home's row for the same registry unit.
@@ -3704,7 +3708,7 @@ fn predicted_key_inputs(
         },
         |var| file_hasher.invocation_env.var_os(var),
     );
-    if let Some(shared) = from_remote {
+    if let Some(shared) = from_remote.as_deref() {
         keep_remote_plain_row(file_hasher, shared, args, &record, &validated);
     }
     validated
