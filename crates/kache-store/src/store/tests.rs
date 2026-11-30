@@ -14546,11 +14546,19 @@ fn acquire_reopens_when_the_lock_file_was_unlinked_between_open_and_lock() {
     drop(lock);
 }
 
+/// An unmarked lock (the scheduler's permit and recovery slots) writes
+/// nothing: not its own file, and it removes no storing mark or note beside
+/// it either, which only a marked lock may leave and so only a marked lock
+/// clears as it takes over from a dead holder.
 #[test]
 fn an_unmarked_lock_excludes_without_writing_its_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slot");
     std::fs::write(&path, b"").unwrap();
+    let mark = path.with_extension("storing");
+    let note = path.with_extension("note");
+    std::fs::write(&mark, b"1").unwrap();
+    std::fs::write(&note, b"left").unwrap();
     let lock = StoreLock::try_acquire_unmarked(&path)
         .unwrap()
         .expect("lock acquired");
@@ -14558,7 +14566,14 @@ fn an_unmarked_lock_excludes_without_writing_its_file() {
     drop(lock);
     // Read after release: Windows refuses reads of a locked range.
     assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(mark.exists(), "an unmarked acquire removed a storing mark");
+    assert!(note.exists(), "an unmarked acquire removed a note");
     assert!(StoreLock::try_acquire_unmarked(&path).unwrap().is_some());
+    let marked = StoreLock::try_acquire(&path).unwrap();
+    assert!(marked.is_some(), "the slot is free again");
+    drop(marked);
+    assert!(!mark.exists(), "a marked acquire clears a dead mark");
+    assert!(!note.exists(), "a marked acquire clears a dead note");
 }
 
 #[test]

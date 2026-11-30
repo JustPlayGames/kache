@@ -2364,6 +2364,10 @@ pub struct StoreLock {
     /// The note this holder left beside the lock ([`StoreLock::mark_note`]),
     /// removed before the lock is released.
     note: Option<PathBuf>,
+    /// Taken with the pid write ([`StoreLock::try_acquire_unmarked`] is
+    /// not): only such a lock clears a dead holder's mark and note, so only
+    /// such a lock may leave one.
+    marked: bool,
 }
 
 /// Lock guard for a cache key. Dropping it releases the OS lock.
@@ -2612,15 +2616,20 @@ impl StoreLock {
             file.seek(SeekFrom::Start(0))?;
             write!(file, "{}", std::process::id())?;
         }
-        // A storing mark found while holding the lock is one a holder that
-        // died left behind ([`StoreLock::mark_storing`]).
-        let _ = fs::remove_file(storing_mark_path(path));
-        let _ = fs::remove_file(note_path(path));
+        // A storing mark or note found while holding the lock is one a
+        // holder that died left behind ([`StoreLock::mark_storing`],
+        // [`StoreLock::mark_note`]). An unmarked lock never carries either,
+        // so it skips the two unlinks (two path lookups per slot per scan).
+        if mark {
+            let _ = fs::remove_file(storing_mark_path(path));
+            let _ = fs::remove_file(note_path(path));
+        }
         Ok(Self {
             file,
             path: path.to_path_buf(),
             storing: None,
             note: None,
+            marked: mark,
         })
     }
 
@@ -2630,6 +2639,13 @@ impl StoreLock {
     /// meanwhile left is removed by the next holder as it takes the lock.
     /// Best effort: a note that cannot be written reads as none.
     pub fn mark_note(&mut self, note: &str) {
+        debug_assert!(
+            self.marked,
+            "an unmarked lock never clears a dead holder's note, so it must not leave one"
+        );
+        if !self.marked {
+            return;
+        }
         let path = note_path(&self.path);
         let tmp = path.with_extension(format!("note.{}", std::process::id()));
         if fs::write(&tmp, note).is_ok() && fs::rename(&tmp, &path).is_ok() {
@@ -2656,6 +2672,13 @@ impl StoreLock {
     /// holder killed meanwhile leaves one that names an exited process.
     /// Best effort: a mark that cannot be written only costs that wait.
     pub fn mark_storing(&mut self) {
+        debug_assert!(
+            self.marked,
+            "an unmarked lock never clears a dead holder's mark, so it must not leave one"
+        );
+        if !self.marked {
+            return;
+        }
         let mark = storing_mark_path(&self.path);
         if fs::write(&mark, std::process::id().to_string()).is_ok() {
             self.storing = Some(mark);
@@ -2725,6 +2748,9 @@ impl StoreLock {
     /// costs a filesystem transaction on every acquire. Use it for the
     /// scheduler's permit and recovery slots, taken on every compile. Not for
     /// a lock file a sweep ages by mtime: the pid write is what refreshes it.
+    /// Nor for one that may carry a storing mark or a note: an unmarked lock
+    /// neither clears a dead holder's nor leaves its own ([`Self::mark_storing`]
+    /// and [`Self::mark_note`] do nothing on it; a debug build panics).
     pub fn try_acquire_unmarked(path: &Path) -> Result<Option<Self>> {
         Self::acquire_current(path, Self::try_lock_file, || {}, false)
     }
