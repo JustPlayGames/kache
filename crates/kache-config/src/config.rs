@@ -59,6 +59,9 @@ pub fn default_remote_key_listing(remote: Option<&RemoteConfig>) -> bool {
 pub const DEFAULT_PREFETCH_MAX_KEYS: u64 = 2000;
 pub const DEFAULT_PREFETCH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_PREFETCH_DEADLINE_SECS: u64 = 300;
+/// Bytes of incremental state a store keeps for checkouts to start from once
+/// the checkout that made it is gone ([`Config::seed_pool_max_size`]).
+pub const DEFAULT_SEED_POOL_MAX_SIZE: u64 = 32 << 30;
 
 /// Put-side admission control is off by default. A non-zero threshold skips
 /// local retention unless the current wrapper path can publish the canonical
@@ -704,6 +707,12 @@ pub struct Config {
     /// `KACHE_AUTO_RECOVER_TARGET_FREE_BYTES` or `[cache]
     /// auto_recover_target_free_bytes`.
     pub auto_recover_target_free_bytes: u64,
+    /// Bytes of incremental state kept for other checkouts to start from
+    /// after the checkouts that made it are removed (`kache targets
+    /// keep-seeds`): past it, the state used least recently goes first.
+    /// `0` keeps none. Set via `KACHE_SEED_POOL_MAX_SIZE` or `[cache]
+    /// seed_pool_max_size`; [`DEFAULT_SEED_POOL_MAX_SIZE`] otherwise.
+    pub seed_pool_max_size: u64,
     /// Let free-space recovery also remove idle target directories, not only
     /// cache entries. Off by default: it deletes build output in worktrees,
     /// some of which no build through Kache has used. Set via
@@ -1174,6 +1183,9 @@ pub struct CacheFileConfig {
     /// See [`Config::auto_recover_target_free_bytes`].
     #[serde(default, deserialize_with = "crate::size::optional_bytes")]
     pub auto_recover_target_free_bytes: Option<u64>,
+    /// See [`Config::seed_pool_max_size`].
+    #[serde(default, deserialize_with = "crate::size::optional_bytes")]
+    pub seed_pool_max_size: Option<u64>,
     /// See [`Config::auto_recover_targets`].
     pub auto_recover_targets: Option<bool>,
     /// See [`Config::scheduler_memory_pressure`].
@@ -1837,6 +1849,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "KACHE_AUTO_RECOVER_TARGET_FREE_BYTES",
         "cache.auto_recover_target_free_bytes",
     ),
+    ("KACHE_SEED_POOL_MAX_SIZE", "cache.seed_pool_max_size"),
     ("KACHE_AUTO_RECOVER_TARGETS", "cache.auto_recover_targets"),
     (
         "KACHE_SCHEDULER_MEMORY_PRESSURE",
@@ -2772,6 +2785,7 @@ impl Config {
             Self::auto_recover_min_free_bytes_for(invocation, &file_config);
         let auto_recover_target_free_bytes =
             Self::auto_recover_target_free_bytes_for(invocation, &file_config);
+        let seed_pool_max_size = Self::seed_pool_max_size_for(invocation, &file_config);
         let auto_recover_targets = Self::auto_recover_targets_enabled_for(invocation, &file_config);
         let scheduler_memory_pressure =
             Self::scheduler_memory_pressure_enabled_for(invocation, &file_config);
@@ -2959,6 +2973,7 @@ impl Config {
             auto_clean_idle_targets_days,
             auto_recover_min_free_bytes,
             auto_recover_target_free_bytes,
+            seed_pool_max_size,
             auto_recover_targets,
             scheduler_memory_pressure,
             auto_clean_unused_units_days,
@@ -4232,6 +4247,23 @@ impl Config {
                     .and_then(|c| c.auto_recover_target_free_bytes)
             })
             .unwrap_or(0)
+    }
+
+    /// [`Config::seed_pool_max_size`]: `KACHE_SEED_POOL_MAX_SIZE` (env
+    /// wins), else `[cache] seed_pool_max_size`, else the default.
+    fn seed_pool_max_size_for(invocation: &InvocationEnv, file_config: &Result<FileConfig>) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, "KACHE_SEED_POOL_MAX_SIZE", ignore_env)
+            .ok()
+            .and_then(|s| parse_size_checked(&s, "KACHE_SEED_POOL_MAX_SIZE"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.seed_pool_max_size)
+            })
+            .unwrap_or(DEFAULT_SEED_POOL_MAX_SIZE)
     }
 
     /// Target removal under the free-space floor, off by default.

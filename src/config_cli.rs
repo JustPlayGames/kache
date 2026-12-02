@@ -230,7 +230,8 @@ fn size_key(key: &str) -> Option<bool> {
         | "cache.prefetch_max_bytes"
         | "cache.max_stored_test_binary_size"
         | "cache.auto_recover_min_free_bytes"
-        | "cache.auto_recover_target_free_bytes" => Some(true),
+        | "cache.auto_recover_target_free_bytes"
+        | "cache.seed_pool_max_size" => Some(true),
         "cache.restore_max_size"
         | "cache.remote_upload_memory_bytes"
         | "cache.build_script_out_dir_max_size" => Some(false),
@@ -379,6 +380,7 @@ mod tests {
             "max_stored_test_binary_size",
             "auto_recover_min_free_bytes",
             "auto_recover_target_free_bytes",
+            "seed_pool_max_size",
             "restore_max_size",
             "remote_upload_memory_bytes",
             "build_script_out_dir_max_size",

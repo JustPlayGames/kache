@@ -7,7 +7,7 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 /// Under a profile's policy root: one file per published seed, named by its
 /// key and holding its unit's key, so a receiver finds a donor's unit
 /// without reading every unit's marker.
-const SEEDS: &str = "seeds-v2";
+pub(super) const SEEDS: &str = "seeds-v2";
 /// Under a profile's policy root: this folder keeps every unit's graph for
 /// others to start from (`[cache] keep_incremental = "all"`).
 const KEEP_ALL: &str = "keep-all";
@@ -30,7 +30,7 @@ const MAX_SCANNED_DONORS: usize = 8;
 /// crate and finds the same answers. With `/src` every span of that crate
 /// differed too, and an imported graph of a crate built on many of ours was
 /// worth no more than a cold compile.
-const REMAP_PREFIX: &str = if cfg!(windows) {
+pub(super) const REMAP_PREFIX: &str = if cfg!(windows) {
     r"C:\src"
 } else if cfg!(target_os = "linux") {
     "/proc/self/cwd"
@@ -40,11 +40,11 @@ const REMAP_PREFIX: &str = if cfg!(windows) {
 const MAX_DONORS: usize = 256;
 /// Next to a published seed: what its graph was made against
 /// ([`ExternRecord`]).
-const EXTERNS: &str = "externs-v1";
-const MAX_COPY_FILES: usize = 262_144;
+pub(super) const EXTERNS: &str = "externs-v1";
+pub(super) const MAX_COPY_FILES: usize = 262_144;
 /// A test program's graph of a large crate, with its object files, is
 /// several gigabytes.
-const MAX_COPY_BYTES: u64 = 16 << 30;
+pub(super) const MAX_COPY_BYTES: u64 = 16 << 30;
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -464,7 +464,7 @@ impl ExternRecord {
 
 /// What looking for a donor's graph came to.
 #[derive(Debug, PartialEq, Eq)]
-enum Import {
+pub(super) enum Import {
     /// The graph of this donor profile was copied; `other_libraries` when
     /// the donor's record shows it was made against other builds of some
     /// libraries than the receiver's.
@@ -494,7 +494,7 @@ fn index_seed(unit: &AdaptiveUnit, key: &str) {
 }
 
 /// Replace `path` with `bytes` through a file staged in `dir`.
-fn write_small_file(dir: &Path, path: &Path, bytes: &[u8]) -> bool {
+pub(super) fn write_small_file(dir: &Path, path: &Path, bytes: &[u8]) -> bool {
     let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
         return false;
     };
@@ -566,7 +566,7 @@ pub(crate) fn kept_donors(cache_dir: &Path) -> Vec<PathBuf> {
 /// graph was made against the receiver's libraries, then a folder kept for
 /// others, then the newest entry. Profiles without an index (an older
 /// release's) have their units read one by one after that.
-fn import_from(
+pub(super) fn import_from(
     receiver: &AdaptiveUnit,
     profiles: &[PathBuf],
     key: &str,
@@ -998,6 +998,7 @@ fn copy_unit(
     // The receiver's unit lock has been held since before this method.
     // Rename replaces only its empty graph, never partially imports one.
     if fs::rename(stage.path(), &receiver.rustc_dir).is_ok() {
+        super::seed_pool::note_use(&donor.unit_dir);
         Import::Copied {
             profile: profile.to_path_buf(),
             other_libraries,
@@ -1007,9 +1008,9 @@ fn copy_unit(
     }
 }
 
-struct CopyBudget {
-    files: usize,
-    bytes: u64,
+pub(super) struct CopyBudget {
+    pub(super) files: usize,
+    pub(super) bytes: u64,
 }
 
 fn finalized_session(path: &Path, depth: usize) -> bool {
@@ -1050,7 +1051,12 @@ pub(super) fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u
     newest
 }
 
-fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) -> io::Result<()> {
+pub(super) fn copy_tree(
+    source: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
     if depth > 8 {
         return Err(io::Error::other("incremental tree too deep"));
     }

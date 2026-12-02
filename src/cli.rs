@@ -21,6 +21,7 @@ mod doctor_daemon;
 mod doctor_keys;
 mod doctor_probe;
 mod doctor_storage;
+pub(crate) mod keep_seeds;
 pub mod login;
 mod miss_diagnosis;
 mod sync_scope;

@@ -10376,6 +10376,10 @@ fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> 
         .into_iter()
         .filter(|donor| *donor != own)
         .collect();
+    // What removed checkouts left for this profile (`kache targets keep-seeds`).
+    if let Some(pool) = crate::incremental_policy::seed_pool_profile(&routed.cache_dir, suffix) {
+        donors.push(pool);
+    }
     if let Ok(targets) = store.tracked_target_roots(0) {
         for donor in worktree_donor_profiles(&target, suffix, targets) {
             if !donors.contains(&donor) {

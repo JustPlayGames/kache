@@ -249,6 +249,13 @@ enum TargetCommands {
         #[arg(value_name = "TARGET")]
         paths: Vec<PathBuf>,
     },
+    /// Before checkouts are removed, keep the compiler state their builds
+    /// left for other checkouts' first builds to start from
+    KeepSeeds {
+        /// Checkouts, or Cargo target directories, about to be removed
+        #[arg(value_name = "DIR", required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1014,6 +1021,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         Some(Commands::Targets {
             command: Some(TargetCommands::Share { apply, paths }),
         }) => target_dedup::run(&config, &paths, apply, json),
+        Some(Commands::Targets {
+            command: Some(TargetCommands::KeepSeeds { paths }),
+        }) => cli::keep_seeds::run(&config, &paths, json),
         #[cfg(unix)]
         Some(Commands::Init {
             shims: Some(dir),

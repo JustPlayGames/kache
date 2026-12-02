@@ -964,6 +964,7 @@ fn target_cleanup_defaults_and_env_precedence() {
     let _floor = NamedEnvGuard::remove("KACHE_AUTO_RECOVER_MIN_FREE_BYTES");
     let _recover_targets = NamedEnvGuard::remove("KACHE_AUTO_RECOVER_TARGETS");
     let _units = NamedEnvGuard::remove("KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS");
+    let _pool = NamedEnvGuard::remove("KACHE_SEED_POOL_MAX_SIZE");
     // The default differs in CI, which this suite may itself run in.
     let _ci = NamedEnvGuard::remove("CI");
     let _gha = NamedEnvGuard::remove("GITHUB_ACTIONS");
@@ -979,6 +980,10 @@ fn target_cleanup_defaults_and_env_precedence() {
     assert!(
         !config.auto_recover_targets,
         "removing targets to recover space is opt-in"
+    );
+    assert_eq!(
+        config.seed_pool_max_size, DEFAULT_SEED_POOL_MAX_SIZE,
+        "removed checkouts' seeds are kept up to a bound"
     );
     {
         let _in_ci = NamedEnvGuard::set("GITHUB_ACTIONS", "true");
@@ -1007,22 +1012,25 @@ fn target_cleanup_defaults_and_env_precedence() {
 
     std::fs::write(
         &config_path,
-        "[cache]\nauto_clean_orphaned_targets = false\nauto_clean_idle_targets_days = 30\nauto_recover_min_free_bytes = 1073741824\n",
+        "[cache]\nauto_clean_orphaned_targets = false\nauto_clean_idle_targets_days = 30\nauto_recover_min_free_bytes = 1073741824\nseed_pool_max_size = \"4GiB\"\n",
     )
     .unwrap();
     let config = Config::load().unwrap();
     assert!(!config.auto_clean_orphaned_targets);
     assert_eq!(config.auto_clean_idle_targets_days, 30);
     assert_eq!(config.auto_recover_min_free_bytes, 1 << 30);
+    assert_eq!(config.seed_pool_max_size, 4 << 30);
 
     let _on = NamedEnvGuard::set("KACHE_AUTO_CLEAN_ORPHANED_TARGETS", "1");
     let _days = NamedEnvGuard::set("KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS", "7");
     let _floor_override = NamedEnvGuard::set("KACHE_AUTO_RECOVER_MIN_FREE_BYTES", "2147483648");
+    let _pool_off = NamedEnvGuard::set("KACHE_SEED_POOL_MAX_SIZE", "0");
     let config = Config::load().unwrap();
     assert!(config.auto_clean_orphaned_targets);
     assert_eq!(config.auto_clean_idle_targets_days, 7);
     assert_eq!(config.auto_recover_min_free_bytes, 2 << 30);
-    drop((_on, _days, _floor_override));
+    assert_eq!(config.seed_pool_max_size, 0, "0 keeps none");
+    drop((_on, _days, _floor_override, _pool_off));
 
     std::fs::write(
         &config_path,
@@ -1048,10 +1056,12 @@ fn target_cleanup_defaults_and_env_precedence() {
     let _ignored = NamedEnvGuard::set("KACHE_AUTO_CLEAN_ORPHANED_TARGETS", "0");
     let _ignored_days = NamedEnvGuard::set("KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS", "9");
     let _ignored_floor = NamedEnvGuard::set("KACHE_AUTO_RECOVER_MIN_FREE_BYTES", "5242880");
+    let _ignored_pool = NamedEnvGuard::set("KACHE_SEED_POOL_MAX_SIZE", "5242880");
     let config = Config::load().unwrap();
     assert!(config.auto_clean_orphaned_targets);
     assert_eq!(config.auto_clean_idle_targets_days, 3);
     assert_eq!(config.auto_recover_min_free_bytes, 1 << 20);
+    assert_eq!(config.seed_pool_max_size, DEFAULT_SEED_POOL_MAX_SIZE);
 }
 
 #[test]
@@ -3504,6 +3514,7 @@ fn test_file_config_roundtrip() {
         workspace: None,
         cache: Some(CacheFileConfig {
             blaze: None,
+            seed_pool_max_size: None,
             separate_check_targets: None,
             readonly_store: None,
             bypass_env: None,
@@ -4317,6 +4328,7 @@ fn test_config_store_dir() {
         auto_clean_idle_targets_days: 0,
         auto_recover_min_free_bytes: 0,
         auto_recover_target_free_bytes: 0,
+        seed_pool_max_size: 0,
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
@@ -4430,6 +4442,7 @@ fn test_config_index_db_path() {
         auto_clean_idle_targets_days: 0,
         auto_recover_min_free_bytes: 0,
         auto_recover_target_free_bytes: 0,
+        seed_pool_max_size: 0,
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
@@ -4539,6 +4552,7 @@ fn test_config_event_log_path() {
         auto_clean_idle_targets_days: 0,
         auto_recover_min_free_bytes: 0,
         auto_recover_target_free_bytes: 0,
+        seed_pool_max_size: 0,
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
@@ -4715,6 +4729,7 @@ fn test_config_socket_path() {
         auto_clean_idle_targets_days: 0,
         auto_recover_min_free_bytes: 0,
         auto_recover_target_free_bytes: 0,
+        seed_pool_max_size: 0,
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
@@ -5534,6 +5549,7 @@ fn test_save_and_load_file_config() {
         workspace: None,
         cache: Some(CacheFileConfig {
             blaze: None,
+            seed_pool_max_size: None,
             separate_check_targets: None,
             readonly_store: None,
             bypass_env: None,

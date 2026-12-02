@@ -2194,6 +2194,7 @@ mod tests {
                 auto_clean_idle_targets_days: None,
                 auto_recover_min_free_bytes: None,
                 auto_recover_target_free_bytes: None,
+                seed_pool_max_size: None,
                 restore_max_size: None,
                 auto_recover_targets: None,
                 scheduler_memory_pressure: None,
