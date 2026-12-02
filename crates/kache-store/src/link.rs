@@ -1752,7 +1752,7 @@ pub fn prepare_writable_target_from_bytes(
 /// Remove any file already at `target_path` so a fresh clone / hardlink /
 /// write can take its place. A previous restore may have left a
 /// read-only hardlink or reflink of a store blob here.
-fn clear_target(target_path: &Path) -> Result<()> {
+pub fn clear_target(target_path: &Path) -> Result<()> {
     if let Some(result) =
         crate::workspace::dispatch(crate::workspace::Operation::Remove(target_path))
     {

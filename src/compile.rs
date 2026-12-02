@@ -1096,7 +1096,7 @@ fn for_each_prefix_match_in_dir(
 ///
 /// Probes a fixed candidate set on the cargo hot path. When `--emit` includes
 /// per-CGU kinds, falls back to a prefix `read_dir` (unbounded names).
-fn discover_output_files(
+pub(crate) fn discover_output_files(
     output_path: Option<&Path>,
     out_dir: Option<&Path>,
     crate_name: Option<&str>,

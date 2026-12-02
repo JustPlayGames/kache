@@ -86,6 +86,7 @@ mod shared_tree;
 mod shim_diagnostics;
 mod since;
 mod windows_manifest;
+mod wrapper_unit_id;
 // Both callers (`clean`'s classifier and `compute_link_stats`) are `cfg(unix)`,
 // because `nlink` is the signal they combine with. Windows ReFS block-cloning
 // has no read-side query to implement this against — `FSCTL_DUPLICATE_EXTENTS`
@@ -2016,7 +2017,10 @@ fn run_compiler_invocation_inner(
             package_dirs::respell_for(&mut env);
             let exit = match out_dir_alias::apply_for(&config, args, &mut env) {
                 Some(exit) => exit,
-                None => wrapper::run_for(&config, args, &env)?,
+                // Clippy's units compile under an id no path decides.
+                None => wrapper_unit_id::run_for(args, &env, |args| {
+                    wrapper::run_for(&config, args, &env)
+                })?,
             };
             drop(trace);
             exit
