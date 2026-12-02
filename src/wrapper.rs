@@ -4015,6 +4015,11 @@ pub(crate) fn run_for(
         extra_inputs_hasher.arm_too_new_guard(invocation_start_ns, 0);
     }
     let crate_name = args.crate_name.as_deref().unwrap_or("unknown");
+    // A registry unit whose outputs named the registry's sources here keys its
+    // env deps by value for this whole invocation.
+    let _registry_env = crate::cache_key::RegistryEnvScope::enter(
+        crate::embedded_checkout::registry_env_bound(&config.cache_dir, &args),
+    );
     let trace_extra = crate::phase_trace::phase("extra_inputs_resolve");
     let extra_inputs =
         crate::extra_inputs::ExtraInputsSnapshot::resolve_for_rustc(&args, &extra_inputs_hasher)
@@ -5813,13 +5818,18 @@ fn run_parsed_rustc(
     // outputs under a key bound to this checkout (#2037); this fork has no
     // list of lookup keys to find one by (its lookups, flights and hand-offs
     // all go by the one key), so it still declines them.
-    let key_binds_manifest_dir =
-        crate::embedded_checkout::key_binds_manifest_dir(key_outputs.env_deps.as_ref());
+    let key_binds_manifest_dir = key_outputs.binds_manifest_dir;
+    let registry_src = key_outputs
+        .registry_env_portable
+        .then(|| crate::cache_key::remapped_registry_src(args))
+        .flatten();
     let names_checkout = || {
         crate::embedded_checkout::embedded_checkout_reason(
             args,
             &result.artifacts,
             key_binds_manifest_dir,
+            registry_src.as_deref(),
+            &config.cache_dir,
         )
     };
     if let Some(reason) = unaudited.or(degraded).or(unpaired).or_else(names_checkout) {
