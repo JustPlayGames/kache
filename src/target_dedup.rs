@@ -113,14 +113,18 @@ pub(crate) fn may_replace(matched: bool, same_device: bool, busy: bool) -> bool 
 }
 
 /// Profile directory whose `.cargo-lock` covers `file` inside `target`.
+///
+/// A unit's directory is recognized in both of Cargo's layouts
+/// ([`crate::cargo_layout`]): from 1.100 a compile writes into
+/// `<profile>/build/<pkg>/<hash>/out`, and taking that `out` for the profile
+/// would lock a file no build waits on. A file outside every unit directory
+/// (one Cargo uplifted into the profile) is covered by its own directory.
 pub(crate) fn profile_dir(target: &Path, file: &Path) -> Option<PathBuf> {
     let parent = file.parent()?;
-    let profile = if parent.file_name() == Some(std::ffi::OsStr::new("deps")) {
-        parent.parent()?
-    } else {
-        parent
-    };
-    profile.starts_with(target).then(|| profile.to_path_buf())
+    let profile = crate::cargo_layout::profile_dir(parent)
+        .or_else(|| crate::cargo_layout::out_dir_profile(parent).map(Path::to_path_buf))
+        .unwrap_or_else(|| parent.to_path_buf());
+    profile.starts_with(target).then_some(profile)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1429,6 +1433,20 @@ mod tests {
             PathBuf::from("/work/target/aarch64-apple-darwin/release")
         );
         assert!(profile_dir(target, Path::new("/elsewhere/debug/deps/libfoo.rlib")).is_none());
+        // Cargo 1.100's unit directories, a legacy build script's OUT_DIR and
+        // an uplifted file are all under the profile's one lock.
+        for file in [
+            "/work/target/debug/build/foo/0123456789abcdef/out/libfoo-0123456789abcdef.rlib",
+            "/work/target/debug/build/foo-0123456789abcdef/out/libbundled.a",
+            "/work/target/debug/examples/demo.exe",
+            "/work/target/debug/foo.exe",
+        ] {
+            assert_eq!(
+                profile_dir(target, Path::new(file)).unwrap(),
+                PathBuf::from("/work/target/debug"),
+                "{file}"
+            );
+        }
     }
 
     #[test]
