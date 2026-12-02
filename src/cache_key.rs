@@ -7150,10 +7150,10 @@ impl StaticLibUse {
     /// never share a row.
     fn memo_namespace(self) -> &'static str {
         match self {
-            Self::Rlib => "static-ar-v1-rlib",
-            Self::Bundled => "static-ar-v12-bundled",
-            Self::Linked => "static-ar-v11-linked",
-            Self::StrippedLink => "static-ar-v1-stripped-link",
+            Self::Rlib => "static-ar-v2-rlib",
+            Self::Bundled => "static-ar-v13-bundled",
+            Self::Linked => "static-ar-v12-linked",
+            Self::StrippedLink => "static-ar-v2-stripped-link",
         }
     }
 }

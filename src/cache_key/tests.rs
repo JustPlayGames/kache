@@ -11544,7 +11544,7 @@ fn hash_static_lib_caches_and_is_namespace_isolated() {
 
     let portable = fh.hash_static_lib(&lib).unwrap();
     assert!(
-        portable.starts_with("gnu-ar-v2:"),
+        portable.starts_with("gnu-ar-v3:"),
         "a GNU archive gets the structural member digest"
     );
     // Second call returns the SAME value (cache round-trip, not corruption).
@@ -11553,7 +11553,7 @@ fn hash_static_lib_caches_and_is_namespace_isolated() {
     // Namespace isolation: a whole-file hash of the SAME path is a plain-hex
     // digest under a different cache row — it must not be the static-lib value.
     let whole = fh.hash(&lib).unwrap();
-    assert!(!whole.starts_with("gnu-ar-v2:"));
+    assert!(!whole.starts_with("gnu-ar-v3:"));
     assert_ne!(whole, portable);
     // And the static-lib digest is still the portable one after `hash` ran.
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), portable);
@@ -11574,7 +11574,7 @@ fn hash_static_lib_gnu_longname_archive_is_checkout_independent() {
         std::fs::write(&lib, &bytes).unwrap();
         for usage in [StaticLibUse::Bundled, StaticLibUse::Linked] {
             let digest = fh.hash_static_lib_for(&lib, usage).unwrap();
-            assert!(digest.starts_with("gnu-ar-v2:"), "{usage:?}: {digest}");
+            assert!(digest.starts_with("gnu-ar-v3:"), "{usage:?}: {digest}");
             digests.push(digest);
         }
     }
@@ -11621,8 +11621,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v8\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v11_linked_key = FileFingerprint {
         path: format!("static-ar-v11-linked\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v12-linked\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -11649,9 +11653,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v7_key, "legacy-path-bound-bsd-elf-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v11_linked_key, "legacy-cc-dir-hash-named-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
-    assert!(computed.starts_with("gnu-ar-v2:"));
+    assert!(computed.starts_with("gnu-ar-v3:"));
     assert_ne!(computed, "legacy-whole-file-sentinel");
     assert_ne!(computed, "legacy-member-sentinel");
     assert_ne!(computed, "legacy-unguarded-object-sentinel");
@@ -11660,6 +11667,7 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
     assert_ne!(computed, "legacy-path-bound-coff-sentinel");
+    assert_ne!(computed, "legacy-cc-dir-hash-named-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -11680,11 +11688,11 @@ fn hash_static_lib_v3_memo_cannot_bypass_object_gate() {
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
-    cache.put(&stale_key, "gnu-ar-v2:unguarded").unwrap();
+    cache.put(&stale_key, "gnu-ar-v3:unguarded").unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("path-ar-v1:"));
-    assert_ne!(computed, "gnu-ar-v2:unguarded");
+    assert_ne!(computed, "gnu-ar-v3:unguarded");
 }
 
 #[test]
@@ -11921,7 +11929,7 @@ fn a_link_that_strips_debug_info_keys_its_archives_without_it() {
     };
     let (home_a, home_b) = crate::native_archive::two_homes_archives_for_tests();
     let stripped = hash_in("a", &home_a, StaticLibUse::StrippedLink);
-    assert!(stripped.starts_with("gnu-ar-strip-v1:"), "{stripped}");
+    assert!(stripped.starts_with("gnu-ar-strip-v2:"), "{stripped}");
     assert_eq!(stripped, hash_in("b", &home_b, StaticLibUse::StrippedLink));
     assert_ne!(
         hash_in("c", &home_a, StaticLibUse::Linked),
@@ -11969,7 +11977,7 @@ fn linked_dwarf_archive_stays_path_bound() {
     // Without DWARF, a linked archive keeps the structural digest.
     let plain = gnu_ar_one_object(b"object");
     let linked_plain = hash_in("c", &plain, StaticLibUse::Linked);
-    assert!(linked_plain.starts_with("gnu-ar-v2:"));
+    assert!(linked_plain.starts_with("gnu-ar-v3:"));
     assert_eq!(linked_plain, hash_in("d", &plain, StaticLibUse::Linked));
 }
 
@@ -11998,8 +12006,8 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let fingerprint = FileFingerprint::from_path(&lib).unwrap();
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
-        ("static-ar-v12-bundled", &bundled),
-        ("static-ar-v11-linked", &linked),
+        ("static-ar-v13-bundled", &bundled),
+        ("static-ar-v12-linked", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -12027,7 +12035,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v11-linked\0{}", fingerprint.path),
+            path: format!("static-ar-v12-linked\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);
