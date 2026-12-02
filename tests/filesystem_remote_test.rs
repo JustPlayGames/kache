@@ -1977,6 +1977,60 @@ fn fresh_client_builds_after_a_published_row(tamper: impl FnOnce(&Path)) -> serd
     event
 }
 
+/// A client that built the unit at an older commit holds rows of that tree
+/// only. After a pull, the remote's row of the tree checked out now saves
+/// it the pre-pass, as it saves an empty client's.
+#[test]
+fn a_pulled_client_uses_the_remote_row_of_the_new_tree() {
+    build_kache();
+    let shared = TempDir::new().unwrap();
+    let checkouts = TempDir::new().unwrap();
+    let a = workspace_checkout(checkouts.path(), "a");
+    let b = workspace_checkout(checkouts.path(), "b");
+
+    let beta = Client::with_predictions(shared.path());
+    beta.start_daemon();
+    beta.compile_workspace_member(&b);
+    let old = crate_event(&beta.report_with_event("kt"), "kt").clone();
+    assert_eq!(old["result"], "miss", "{old}");
+    wait_for_prediction_rows(shared.path(), 1);
+    beta.stop_daemon_and_wait();
+
+    // The pull: both checkouts move to a commit that adds a module.
+    for checkout in [&a, &b] {
+        std::fs::write(checkout.join("kt/src/extra.rs"), "pub fn more() -> u32 { 1 }\n").unwrap();
+        std::fs::write(
+            checkout.join("kt/src/lib.rs"),
+            "mod extra;\npub const SHARED: &str = include_str!(\"../../assets/shared.txt\");\n",
+        )
+        .unwrap();
+    }
+    let rows = remote_prediction_rows(shared.path());
+    let before = std::fs::read(&rows[0]).unwrap();
+    let alpha = Client::with_predictions(shared.path());
+    alpha.start_daemon();
+    alpha.compile_workspace_member(&a);
+    let fresh = crate_event(&alpha.report_with_event("kt"), "kt").clone();
+    assert_eq!(fresh["result"], "miss", "{fresh}");
+    let cache_key = fresh["cache_key"].as_str().unwrap().to_owned();
+    assert_ne!(old["cache_key"], cache_key.as_str());
+    wait_for_remote_entry(shared.path(), "kt", &cache_key);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while std::fs::read(&rows[0]).unwrap() == before {
+        assert!(Instant::now() < deadline, "the new tree's row never arrived");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    alpha.stop_daemon_and_wait();
+
+    beta.start_daemon();
+    std::fs::remove_dir_all(b.join("target")).unwrap();
+    beta.compile_workspace_member(&b);
+    let event = crate_event(&beta.report(), "kt").clone();
+    assert_eq!(event["cache_key"], cache_key.as_str(), "{event}");
+    assert_eq!(event["compiler_runs"], 0, "{event}");
+    assert_eq!(event["dep_info_runs"], 0, "no pre-pass after the pull: {event}");
+}
+
 #[test]
 fn a_fresh_client_uses_the_remote_prediction_row_instead_of_the_pre_pass() {
     let event = fresh_client_builds_after_a_published_row(|_| {});

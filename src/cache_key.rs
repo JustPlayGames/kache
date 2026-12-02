@@ -3650,22 +3650,30 @@ fn predicted_key_inputs(
     // the shared row and another checkout's row are tried as if it were
     // absent, each under the same guard. Only when none of them fits does
     // the unit take the pre-pass, still reported as `tree-changed`.
-    let local = file_hasher.input_prediction(&identity);
-    let stale_local = match (&tree, &local) {
-        (Some(tree), Some(record)) => record.tree.as_ref().is_some_and(|recorded| {
+    // The shared row made here under another tree is passed over the same
+    // way: after a pull both rows name the old tree, and the remote's row,
+    // or another checkout's, may be the new tree's.
+    let stale = |record: &InputPrediction| match &tree {
+        Some(tree) => record.tree.as_ref().is_some_and(|recorded| {
             Some(recorded) != expected_tree(tree, &record.sources, workspace.as_ref()).as_ref()
         }),
-        _ => false,
+        None => false,
     };
-    let local = local.filter(|_| !stale_local);
+    let local = file_hasher.input_prediction(&identity);
+    let mut passed_over = local.as_ref().is_some_and(stale);
+    let local = local.filter(|_| !passed_over);
     let Some(record) = local
         .or_else(|| {
             let shared = rustc_shared_prediction_identity(args)?;
-            file_hasher.input_prediction(&shared).or_else(|| {
-                let record = remote_plain_row(&shared, &registry_src_of(args, &vars)?)?;
-                from_remote = Some(shared);
-                Some(record)
-            })
+            match file_hasher.input_prediction(&shared) {
+                Some(record) if !stale(&record) => Some(record),
+                found => {
+                    passed_over |= found.is_some();
+                    let record = remote_plain_row(&shared, &registry_src_of(args, &vars)?)?;
+                    from_remote = Some(shared);
+                    Some(record)
+                }
+            }
         })
         .or_else(|| {
             // Another Cargo home's row for the same registry unit.
@@ -3679,7 +3687,7 @@ fn predicted_key_inputs(
             None => relocated_key_inputs(args, file_hasher, tree, tree_guard),
         };
         return elsewhere.map_err(|rejection| {
-            if stale_local {
+            if passed_over {
                 Rejection::TreeChanged
             } else {
                 rejection
@@ -3877,13 +3885,26 @@ fn portable_key_inputs(
     } else if let Some(record) = file_hasher.portable_prediction_under(identity, tree) {
         return validate(&record);
     }
-    // Rows of other trees only: what one row of another tree said before
-    // rows were kept per tree, without asking the remote.
-    if file_hasher.has_portable_rows_of_other_trees(identity) {
-        return Err(Rejection::TreeChanged);
-    }
-    let record = remote_portable_row(identity).ok_or(Rejection::NoRecord)?;
-    let validated = validate(&record);
+    // Rows of other trees only: the tree moved here, by a pull most often,
+    // and the remote's row may be the one of the tree checked out now. Units
+    // this checkout changed itself compile on its own lane and never ask.
+    // Without a remote row that fits, the unit still takes the pre-pass,
+    // reported as `tree-changed`.
+    let other_trees = file_hasher.has_portable_rows_of_other_trees(identity);
+    let Some(record) = remote_portable_row(identity) else {
+        return Err(if other_trees {
+            Rejection::TreeChanged
+        } else {
+            Rejection::NoRecord
+        });
+    };
+    let validated = validate(&record).map_err(|rejection| {
+        if other_trees {
+            Rejection::TreeChanged
+        } else {
+            rejection
+        }
+    });
     crate::phase_trace::decision(
         "remote_prediction",
         if validated.is_ok() { "used" } else { "refused" },
