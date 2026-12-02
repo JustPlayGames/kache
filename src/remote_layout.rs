@@ -142,8 +142,15 @@ impl<'a> RemoteLayout<'a> {
             .await
     }
 
+    /// Whether the entry's pack is on the remote: the object a restore reads.
+    /// An uploader skips an entry only then. Objects expire one by one (a
+    /// lifecycle rule deletes each a set time after its upload), so a
+    /// manifest can outlive its pack; asking for the manifest would then
+    /// leave the entry unusable for every reader until the manifest expired
+    /// too. A pack without its manifest still restores, and is only missing
+    /// from key listings.
     pub async fn exists_entry(&self, cache_key: &str, crate_name: &str) -> Result<bool> {
-        let object_key = v3_manifest_key(&self.remote.prefix, cache_key, crate_name);
+        let object_key = v3_pack_key(&self.remote.prefix, cache_key, crate_name);
         self.backend.head(&object_key).await
     }
 
@@ -2533,14 +2540,32 @@ pub(crate) mod tests {
 
         backend
             .put(
+                &v3_pack_key(&remote.prefix, "key123", "foo"),
+                (b"pack".to_vec()).into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(layout.exists_entry("key123", "foo").await.unwrap());
+        assert!(!layout.exists_entry("missing", "foo").await.unwrap());
+    }
+
+    /// A manifest whose pack expired first is no entry: the uploader that
+    /// compiled the unit again must put the pack back.
+    #[tokio::test]
+    async fn an_entry_whose_pack_expired_is_absent() {
+        let remote = test_remote();
+        let backend = memory_backend();
+        let layout = RemoteLayout::new(&backend, &remote);
+        backend
+            .put(
                 &v3_manifest_key(&remote.prefix, "key123", "foo"),
                 (b"{}".to_vec()).into(),
                 Some("application/json"),
             )
             .await
             .unwrap();
-        assert!(layout.exists_entry("key123", "foo").await.unwrap());
-        assert!(!layout.exists_entry("missing", "foo").await.unwrap());
+        assert!(!layout.exists_entry("key123", "foo").await.unwrap());
     }
 
     #[tokio::test]

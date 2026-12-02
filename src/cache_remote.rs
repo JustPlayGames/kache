@@ -308,13 +308,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exists_entry_reads_the_v3_manifest_key() {
+    async fn exists_entry_reads_the_v3_pack_key() {
         let (backend, remote) = v3();
         backend
             .put(
-                "artifacts/v3/manifests/foo/key123.json",
-                (b"{}".to_vec()).into(),
-                Some("application/json"),
+                "artifacts/v3/packs/foo/key123.tar.zst",
+                (b"pack".to_vec()).into(),
+                None,
             )
             .await
             .unwrap();

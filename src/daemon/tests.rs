@@ -7575,9 +7575,9 @@ async fn cache_remote_wraps_the_injected_backend() {
     let remote_cache = daemon.cache_remote().await.unwrap();
     backend
         .put(
-            "prefix/v3/manifests/foo/k1.json",
-            (b"{}".to_vec()).into(),
-            Some("application/json"),
+            "prefix/v3/packs/foo/k1.tar.zst",
+            (b"pack".to_vec()).into(),
+            None,
         )
         .await
         .unwrap();
@@ -8093,7 +8093,7 @@ async fn test_socket_prefetch_empty_keys_lists_remote_then_no_op() {
 
 #[tokio::test]
 async fn test_do_upload_skips_when_entry_already_in_remote() {
-    // A seeded manifest makes do_upload see that the entry already exists,
+    // A seeded pack makes do_upload see that the entry already exists,
     // so it returns ok without uploading.
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(dir.path());
@@ -8101,7 +8101,7 @@ async fn test_do_upload_skips_when_entry_already_in_remote() {
 
     let key = test_cache_key("already-remote-upload");
     let client = test_remote_backend();
-    put_test_object(&client, &test_manifest_object_key(&key, "serde"), b"{}").await;
+    put_test_object(&client, &test_pack_object_key(&key, "serde"), b"pack").await;
     let daemon = Arc::new(Daemon::new(config));
     assert!(
         daemon.remote_backend.set(client).is_ok(),
@@ -8170,6 +8170,48 @@ fn test_do_upload_uploads_when_not_in_remote_records_v3_transfer_timestamps() {
                 .unwrap()
         );
         assert_v3_transfer_timestamps(&latest_transfer(&daemon));
+    });
+}
+
+/// Objects expire one by one: a manifest left behind by its expired pack must
+/// not stop the next uploader of that key from putting the pack back.
+#[test]
+fn test_do_upload_puts_back_a_pack_whose_manifest_outlived_it() {
+    let dir = tempfile::tempdir().unwrap();
+    on_a_runtime_of_its_own(Flavor::CurrentThread, async {
+        let mut config = test_config(dir.path());
+        config.remote = Some(test_remote_config());
+        config.prefetch_enabled = false;
+        let key = test_cache_key("half-expired-upload");
+        seed_store_entry(&config, &key, "serde", dir.path());
+        let entry_dir = config.store_dir().join(&key);
+
+        let client = test_remote_backend();
+        put_test_object(&client, &test_manifest_object_key(&key, "serde"), b"{}").await;
+        let daemon = Arc::new(Daemon::new(config));
+        assert!(
+            daemon.remote_backend.set(client.clone()).is_ok(),
+            "inject mock backend"
+        );
+
+        let resp = daemon
+            .do_upload(&UploadJob {
+                key: key.clone(),
+                entry_dir: entry_dir.to_string_lossy().into_owned(),
+                crate_name: "serde".into(),
+                client_epoch: 0,
+                client_version: None,
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        assert!(
+            client
+                .head(&test_pack_object_key(&key, "serde"))
+                .await
+                .unwrap(),
+            "the pack a restore reads is back"
+        );
     });
 }
 
