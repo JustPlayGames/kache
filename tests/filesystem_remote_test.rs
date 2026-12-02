@@ -1748,6 +1748,72 @@ fn a_fresh_client_uses_the_remote_row_of_a_registry_unit() {
     assert_eq!(event["dep_info_runs"], 0, "{event}");
 }
 
+/// The last event the client logged for `kt`, once its daemon has settled.
+fn last_kt_event(client: &Client) -> serde_json::Value {
+    common::settled_events(&client.cache_dir)
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["crate_name"] == "kt")
+        .expect("an event for kt")
+}
+
+/// A registry unit that reads `CARGO_MANIFEST_DIR` serves a machine whose
+/// Cargo home is elsewhere when it reads it only to include a file. One whose
+/// sources keep the directory as a value is keyed by it from its first
+/// compile, so its entry never serves another home.
+#[test]
+fn a_registry_unit_reading_its_directory_travels_only_when_no_output_names_it() {
+    build_kache();
+    let shared = TempDir::new().unwrap();
+    let homes = TempDir::new().unwrap();
+    let base = homes.path().canonicalize().unwrap();
+    let targets = TempDir::new().unwrap();
+    let package_in = |home: &str, lib: &str| {
+        let package = base.join(home).join("registry/src/index-test/kt-1.0.0");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("Cargo.toml"), "[package]\nname = \"kt\"\n").unwrap();
+        std::fs::write(package.join("README.md"), "Docs.\n").unwrap();
+        std::fs::write(package.join("src/lib.rs"), lib).unwrap();
+        package
+    };
+    let build = |client: &Client, package: &Path, target: &str| {
+        let source = package.join("src/lib.rs").display().to_string();
+        client.compile_unit(package, &source, &targets.path().join(target), package);
+        last_kt_event(client)
+    };
+
+    // Read only to include a file: the path stays out of the outputs.
+    let include = "pub const README: &str = \
+                   include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README.md\"));\n";
+    let alpha = Client::new(shared.path());
+    alpha.start_daemon();
+    let cold = build(&alpha, &package_in("alpha", include), "a1");
+    assert_eq!(cold["result"], "miss", "{cold}");
+    let cache_key = cold["cache_key"].as_str().unwrap().to_owned();
+    wait_for_remote_entry(shared.path(), "kt", &cache_key);
+    let beta = Client::new(shared.path());
+    beta.start_daemon();
+    let event = build(&beta, &package_in("beta", include), "b1");
+    assert_eq!(event["cache_key"], cache_key.as_str(), "{event}");
+    assert_eq!(event["compiler_runs"], 0, "another home is served: {event}");
+
+    // Kept as a string the program reads: keyed by the directory at once,
+    // stored and hit here, never served to beta.
+    let runtime = "pub const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\n";
+    let alpha_package = package_in("alpha", runtime);
+    let first = build(&alpha, &alpha_package, "a2");
+    assert_eq!(first["result"], "miss", "stored at once: {first}");
+    let again = build(&alpha, &alpha_package, "a3");
+    assert_eq!(again["result"], "local_hit", "{again}");
+    assert_eq!(again["cache_key"], first["cache_key"], "{again}");
+    wait_for_remote_entry(shared.path(), "kt", first["cache_key"].as_str().unwrap());
+
+    let other = build(&beta, &package_in("beta", runtime), "b2");
+    assert_eq!(other["compiler_runs"], 1, "alpha's directory never reaches beta: {other}");
+    assert_ne!(other["cache_key"], first["cache_key"], "{other}");
+}
+
 /// Build the member in checkout A on client alpha, wait until both its entry
 /// and its prediction row are on the remote, let `tamper` edit the row, and
 /// return client beta's event for a first build of checkout B on an empty

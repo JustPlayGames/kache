@@ -976,6 +976,16 @@ pub struct KeyOutputs {
     /// as a literal? A lib whose key does is one whose consumers are worth
     /// recording (see `out_dir_alias`).
     pub bakes_out_dir: bool,
+    /// Does the key hold `CARGO_MANIFEST_DIR` as rustc saw it? Then outputs
+    /// that embed the unit's directory are bound to it and need no scan
+    /// (`crate::embedded_checkout`).
+    pub binds_manifest_dir: bool,
+    /// Did an env dep of this registry unit enter the key by its place under
+    /// the registry's sources instead of its value
+    /// ([`EnvDepNormalizationDecision::RegistrySource`])? Such a unit's
+    /// outputs must not name its directory: the wrapper checks, and binds a
+    /// unit whose outputs do ([`RegistryEnvScope`]).
+    pub registry_env_portable: bool,
     /// Did the key derive its input set from a record rather than from the
     /// pre-pass? A derived key that misses locally must be recomputed the
     /// slow way before anything reaches the remote, the scheduler or the
@@ -6011,7 +6021,10 @@ fn compute_key_into(
         hasher.set_group("env_deps");
         let aliased_out_dir = crate::out_dir_alias::active_alias();
         let env_dep_paths = EnvDepPaths::new(out_dir.as_deref(), &dep_info.source_files);
+        let registry_src = remapped_registry_src(args);
         let mut bakes_out_dir = false;
+        let mut binds_manifest_dir = false;
+        let mut registry_env_portable = false;
         let mut env_fields = BTreeMap::new();
         for (var, val) in &dep_info.env_deps {
             fold_field(&mut hasher, b"env_dep_var:", var.as_bytes());
@@ -6021,6 +6034,7 @@ fn compute_key_into(
                 &[u8::from(val.is_some())],
             );
             let Some(val) = val else {
+                binds_manifest_dir |= is_manifest_dir_var(var);
                 // NUL cannot occur in an environment value.
                 env_fields.insert(
                     var.clone(),
@@ -6038,7 +6052,12 @@ fn compute_key_into(
                 file_hasher,
                 path_normalizer,
                 aliased_out_dir.as_deref(),
+                registry_src.as_deref(),
             );
+            binds_manifest_dir |=
+                is_manifest_dir_var(var) && normalized_env_dep.decision.keeps_literal_value();
+            registry_env_portable |=
+                normalized_env_dep.decision == EnvDepNormalizationDecision::RegistrySource;
             bakes_out_dir |= env_dep_bakes_out_dir(var, normalized_env_dep.decision, || {
                 env_dep_paths.value_is_under_out_dir(&value)
             });
@@ -6062,6 +6081,8 @@ fn compute_key_into(
         }
         out.env_deps = Some(env_fields);
         out.bakes_out_dir = bakes_out_dir;
+        out.binds_manifest_dir = binds_manifest_dir;
+        out.registry_env_portable = registry_env_portable;
     }
 
     // ── Group B: extern crate artifacts ──
@@ -6899,12 +6920,23 @@ enum EnvDepNormalizationDecision {
     /// unit compiles with (see `out_dir_alias`), the same string in every
     /// checkout.
     AliasedOutDir,
+    /// Keyed by its place under the registry's sources: a registry unit's
+    /// value at or under `<CARGO_HOME>/registry/src`, its own
+    /// `CARGO_MANIFEST_DIR` first of all. That directory holds the same
+    /// package on every machine, and only the Cargo home above it differs.
+    /// Outputs that spell the directory are caught after the compile: the
+    /// wrapper does not store them and binds the unit ([`RegistryEnvScope`]),
+    /// whose later keys hold the value as it is.
+    RegistrySource,
 }
 
 impl EnvDepNormalizationDecision {
     /// Does the key hold the value as rustc sees it, rather than a sentinel?
     fn keeps_literal_value(self) -> bool {
-        !matches!(self, Self::NormalizedPathOnly | Self::ForcedPathOnly)
+        !matches!(
+            self,
+            Self::NormalizedPathOnly | Self::ForcedPathOnly | Self::RegistrySource
+        )
     }
 
     fn as_str(self) -> &'static str {
@@ -6918,6 +6950,7 @@ impl EnvDepNormalizationDecision {
             Self::KeptAbsoluteScanError => "kept absolute: source scan failed",
             Self::ForcedPathOnly => "forced path-only (user-asserted)",
             Self::AliasedOutDir => "aliased OUT_DIR",
+            Self::RegistrySource => "registry source",
         }
     }
 }
@@ -8340,6 +8373,78 @@ fn sentinelized_env_dep_value(
     }
 }
 
+thread_local! {
+    /// Set by the wrapper for a registry unit whose outputs once named its
+    /// directory: its env deps are keyed by value again.
+    static REGISTRY_ENV_BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Key this invocation's registry env deps by value (`bound`), or by their
+/// place under the registry's sources (the default) while the scope lives.
+/// The wrapper enters it once per invocation, before the first key; the
+/// enclosing value comes back when it drops, unwinding included.
+pub(crate) struct RegistryEnvScope {
+    previous: bool,
+    _worker: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl RegistryEnvScope {
+    pub(crate) fn enter(bound: bool) -> Self {
+        Self {
+            previous: REGISTRY_ENV_BOUND.with(|cell| cell.replace(bound)),
+            _worker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for RegistryEnvScope {
+    fn drop(&mut self) {
+        REGISTRY_ENV_BOUND.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn registry_env_bound() -> bool {
+    REGISTRY_ENV_BOUND.with(std::cell::Cell::get)
+}
+
+/// `<CARGO_HOME>/registry/src` of a registry unit compiled with path
+/// remapping, which [`EnvDepNormalizationDecision::RegistrySource`] keys
+/// under.
+pub(crate) fn remapped_registry_src(args: &RustcArgs) -> Option<PathBuf> {
+    if args.skip_path_remap() {
+        return None;
+    }
+    let dir = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
+    registry_src_root(Path::new(&dir)).map(Path::to_path_buf)
+}
+
+/// The key value of an env dep at or under `registry_src`:
+/// `<REGISTRY_SRC>` and its slash path below, the same on every machine. A
+/// value elsewhere, or with a `.`, `..` or empty component below the root,
+/// gives `None`.
+fn registry_source_env_value(value: &EnvDepValue<'_>, registry_src: &Path) -> Option<String> {
+    let relative = |path: &Path| -> Option<String> {
+        let rest = path.strip_prefix(registry_src).ok()?;
+        let mut out = String::from("<REGISTRY_SRC>");
+        for component in rest.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    out.push('/');
+                    out.push_str(part.to_str()?);
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    };
+    relative(Path::new(value.raw)).or_else(|| {
+        let canonical_root = std::fs::canonicalize(registry_src).ok()?;
+        let rest = value.canonical()?.strip_prefix(&canonical_root).ok()?;
+        relative(&registry_src.join(rest))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn normalize_env_dep_value_with_hasher(
     crate_name: &str,
     var: &str,
@@ -8348,8 +8453,27 @@ fn normalize_env_dep_value_with_hasher(
     file_hasher: &FileHasher<'_>,
     path_normalizer: &PathNormalizer,
     aliased_out_dir: Option<&Path>,
+    registry_src: Option<&Path>,
 ) -> NormalizedEnvDep {
     let val = value.raw;
+    // A registry unit's own directory, or anything under the registry's
+    // sources, is one place on every machine below a Cargo home that is not.
+    // A unit whose sources use the value itself (`env!` outside an include)
+    // bakes it, so it keeps the value from its first compile; the output scan
+    // catches what no source shows, such as a proc macro's untracked read.
+    if let Some(registry_src) = registry_src.filter(|_| !registry_env_bound())
+        && let Some(portable) = registry_source_env_value(value, registry_src)
+        && !matches!(
+            env_dep_source_decision(var, paths.source_files, file_hasher),
+            EnvDepNormalizationDecision::KeptAbsoluteRuntimeUse
+                | EnvDepNormalizationDecision::KeptAbsoluteScanError
+        )
+    {
+        return NormalizedEnvDep {
+            value: portable,
+            decision: EnvDepNormalizationDecision::RegistrySource,
+        };
+    }
     // The shared OUT_DIR is one string on this machine whatever the checkout,
     // and the artifact bakes exactly that string. A sentinel from a rule that
     // happens to cover the cache dir (`<HOME>`) would give one key to
@@ -8473,6 +8597,7 @@ fn normalize_env_dep_value_in(
         &EnvDepPaths::new(out_dir, source_files),
         &FileHasher::new(),
         path_normalizer,
+        None,
         None,
     )
 }

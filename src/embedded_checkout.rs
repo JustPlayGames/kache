@@ -37,17 +37,27 @@ const PATH_TAIL: usize = 512;
 /// manifest dir by value (the unit's own source reads `CARGO_MANIFEST_DIR`,
 /// #167), or one for a compile without path remapping, which folds the
 /// local paths.
+///
+/// `registry_src` is the registry's sources directory when the key named an
+/// env dep by its place under it instead of its value: every path below it
+/// is then searched for too, not the unit's own directory alone.
 pub(crate) fn embedded_checkout(
     args: &RustcArgs,
     artifacts: &ArtifactSet,
     key_binds_manifest_dir: bool,
+    registry_src: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
     if key_binds_manifest_dir {
         return Ok(None);
     }
-    let Some(checkout) = Checkout::for_args(args) else {
+    let Some(mut checkout) = Checkout::for_args(args) else {
         return Ok(None);
     };
+    for spelling in registry_src.map(spellings).unwrap_or_default() {
+        if !checkout.spellings.contains(&spelling) {
+            checkout.spellings.push(spelling);
+        }
+    }
     let target = args
         .target_dir()
         .map(|dir| spellings(&dir))
@@ -93,13 +103,30 @@ pub(crate) fn embedded_checkout(
 /// Why this compile's outputs must not be stored, if they name its checkout
 /// or cannot be read to tell. This fork stores no checkout-bound entries, so
 /// an output that names its checkout is declined, as before #2037.
+///
+/// A registry unit whose key named an env dep by its place under the
+/// registry (`registry_src`) and whose outputs name a path there is also
+/// remembered in `cache_dir`: its later compiles on this machine key that
+/// env dep by value ([`registry_env_bound`]) and are stored again.
 pub(crate) fn embedded_checkout_reason(
     args: &RustcArgs,
     artifacts: &ArtifactSet,
     key_binds_manifest_dir: bool,
+    registry_src: Option<&Path>,
+    cache_dir: &Path,
 ) -> Option<String> {
-    match embedded_checkout(args, artifacts, key_binds_manifest_dir) {
+    match embedded_checkout(args, artifacts, key_binds_manifest_dir, registry_src) {
         Ok(None) => None,
+        Ok(Some(_)) if registry_src.is_some() => {
+            if let Err(error) = remember_registry_env_bound(cache_dir, args) {
+                tracing::warn!("could not remember a registry unit that names its directory: {error}");
+            }
+            Some(
+                "an output names a directory under the registry's sources, which its key \
+                 named by place; later builds here key it by value"
+                    .to_string(),
+            )
+        }
         Ok(Some(_)) => Some(
             "an output names this checkout's directory, which a proc macro can embed \
              without the key seeing it"
@@ -107,6 +134,53 @@ pub(crate) fn embedded_checkout_reason(
         ),
         Err(reason) => Some(reason),
     }
+}
+
+/// Folder of the registry units whose outputs named the registry's sources
+/// on this machine, one empty file per unit.
+const REGISTRY_ENV_BOUND_DIR: &str = "registry-env-bound";
+
+/// The file that marks this registry unit as one whose outputs named the
+/// registry's sources. The same package, crate, crate types, emitted kinds
+/// and target name it in every target directory of this machine. `None` for
+/// a unit that is not a registry package compiled with path remapping.
+fn registry_env_marker(cache_dir: &Path, args: &RustcArgs) -> Option<PathBuf> {
+    let registry_src = crate::cache_key::remapped_registry_src(args)?;
+    let manifest = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
+    let package = Path::new(&manifest).strip_prefix(&registry_src).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kache.registry-env-bound.v1\0");
+    for field in [
+        args.crate_name.as_deref().unwrap_or_default(),
+        &package.to_string_lossy().replace('\\', "/"),
+        &args.crate_types.join(","),
+        &args.emit.join(","),
+        args.target.as_deref().unwrap_or("host"),
+    ] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    Some(
+        cache_dir
+            .join(REGISTRY_ENV_BOUND_DIR)
+            .join(hasher.finalize().to_hex().as_str()),
+    )
+}
+
+/// Whether this registry unit's outputs once named the registry's sources
+/// here, so that its key must hold its env deps by value.
+pub(crate) fn registry_env_bound(cache_dir: &Path, args: &RustcArgs) -> bool {
+    registry_env_marker(cache_dir, args).is_some_and(|marker| marker.is_file())
+}
+
+fn remember_registry_env_bound(cache_dir: &Path, args: &RustcArgs) -> std::io::Result<()> {
+    let Some(marker) = registry_env_marker(cache_dir, args) else {
+        return Ok(());
+    };
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(marker, b"")
 }
 
 /// Use the same snapshot of the checkout's paths for scanning and keying.
@@ -155,17 +229,6 @@ fn checkout_spellings(manifest_dir: &Path, workspace_root: Option<&Path>) -> Vec
         }
     }
     checkout
-}
-
-/// Whether the key holds `CARGO_MANIFEST_DIR` by value: rustc reported it as
-/// an env dep, and the key never normalizes that one.
-pub(crate) fn key_binds_manifest_dir(
-    env_deps: Option<&std::collections::BTreeMap<String, String>>,
-) -> bool {
-    env_deps.is_some_and(|deps| {
-        deps.keys()
-            .any(|var| crate::cache_key::is_manifest_dir_var(var))
-    })
 }
 
 /// The spellings a path can take in generated code: as given and canonical,
@@ -459,7 +522,7 @@ mod tests {
             artifact(&pdb, ArtifactKind::DebugBundle),
             artifact(&pdb, ArtifactKind::Other("exp")),
         ]);
-        assert_eq!(embedded_checkout(&args, &clean_set, false), Ok(None));
+        assert_eq!(embedded_checkout(&args, &clean_set, false, None), Ok(None));
 
         let named_set = ArtifactSet::new(vec![
             artifact(&clean, ArtifactKind::Library),
@@ -473,24 +536,24 @@ mod tests {
         )]);
         let identity = Checkout::for_args(&args).unwrap().identity;
         assert_eq!(
-            embedded_checkout(&args, &exe_set, false),
+            embedded_checkout(&args, &exe_set, false, None),
             Ok(Some(identity.clone()))
         );
         assert_eq!(
-            embedded_checkout(&args, &named_set, false),
+            embedded_checkout(&args, &named_set, false, None),
             Ok(Some(identity))
         );
-        assert_eq!(embedded_checkout(&args, &named_set, true), Ok(None));
+        assert_eq!(embedded_checkout(&args, &named_set, true, None), Ok(None));
         let mut unremapped = args.clone();
         unremapped.path_normalize_disabled = true;
-        assert_eq!(embedded_checkout(&unremapped, &named_set, false), Ok(None));
+        assert_eq!(embedded_checkout(&unremapped, &named_set, false, None), Ok(None));
         assert!(Checkout::for_args(&unremapped).is_none());
 
         let missing = ArtifactSet::new(vec![artifact(
             &dir.path().join("gone.rlib"),
             ArtifactKind::Library,
         )]);
-        let reason = embedded_checkout(&args, &missing, false).unwrap_err();
+        let reason = embedded_checkout(&args, &missing, false, None).unwrap_err();
         assert!(reason.contains("could not be read"), "{reason}");
         assert!(reason.contains("gone.rlib"), "{reason}");
     }
@@ -571,20 +634,75 @@ mod tests {
             std::fs::write(&archive, &bytes).unwrap();
             let kind = crate::compiler::classify_by_filename(name);
             let set = ArtifactSet::new(vec![artifact(&archive, kind)]);
-            let found = embedded_checkout(&args, &set, false);
+            let found = embedded_checkout(&args, &set, false, None);
             assert!(matches!(found, Ok(Some(_))), "{name}");
         }
     }
 
+    /// A registry unit whose key named an env dep by its place under the
+    /// registry is checked for any path there, not its own directory alone,
+    /// and is remembered here once an output names one.
     #[test]
-    fn only_a_reported_manifest_dir_binds_the_key() {
-        use std::collections::BTreeMap;
-        assert!(!key_binds_manifest_dir(None));
-        let mut deps = BTreeMap::new();
-        deps.insert("OUT_DIR".to_string(), "h".to_string());
-        assert!(!key_binds_manifest_dir(Some(&deps)));
-        deps.insert("CARGO_MANIFEST_DIR".to_string(), "h".to_string());
-        assert!(key_binds_manifest_dir(Some(&deps)));
+    fn a_registry_unit_naming_the_registry_is_remembered_and_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("home/registry/src");
+        let package = registry.join("index-1/kt-1.0.0");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let invocation = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_MANIFEST_DIR", package.as_os_str())],
+            Some(package.clone()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let args = RustcArgs::parse_for(
+            &[
+                "rustc".into(),
+                "--crate-name=kt".into(),
+                package.join("src/lib.rs").to_str().unwrap().into(),
+                "--crate-type=rlib".into(),
+            ],
+            &invocation,
+        )
+        .unwrap();
+        let rlib = dir.path().join("libkt.rlib");
+        let mut bytes = b"code\0".to_vec();
+        bytes.extend_from_slice(registry.join("index-1/other-2.0.0").to_str().unwrap().as_bytes());
+        std::fs::write(&rlib, &bytes).unwrap();
+        let set = ArtifactSet::new(vec![artifact(&rlib, ArtifactKind::Library)]);
+        let cache = dir.path().join("cache");
+
+        assert_eq!(embedded_checkout(&args, &set, false, None), Ok(None));
+        assert!(embedded_checkout(&args, &set, false, Some(&registry)).is_ok_and(|found| found.is_some()));
+        assert!(!registry_env_bound(&cache, &args));
+        let reason = embedded_checkout_reason(&args, &set, false, Some(&registry), &cache)
+            .expect("an output naming the registry is not stored");
+        assert!(reason.contains("registry"), "{reason}");
+        assert!(registry_env_bound(&cache, &args));
+
+        // Another crate type of the same package is its own unit.
+        let mut lib = args.clone();
+        lib.crate_types = vec!["lib".to_string()];
+        assert!(!registry_env_bound(&cache, &lib));
+        // A workspace unit is never remembered.
+        let member = dir.path().join("w/kt");
+        let workspace = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_MANIFEST_DIR", member.as_os_str())],
+            Some(member.clone()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let member_args = RustcArgs::parse_for(
+            &[
+                "rustc".into(),
+                "--crate-name=kt".into(),
+                member.join("src/lib.rs").to_str().unwrap().into(),
+                "--crate-type=rlib".into(),
+            ],
+            &workspace,
+        )
+        .unwrap();
+        assert!(embedded_checkout_reason(&member_args, &set, false, None, &cache).is_none());
+        assert!(!registry_env_bound(&cache, &member_args));
     }
 
     #[test]

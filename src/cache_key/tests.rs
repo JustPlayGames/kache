@@ -15139,6 +15139,7 @@ fn aliased_out_dir_values_key_the_same_in_every_checkout() {
                     &FileHasher::new(),
                     &pn,
                     Some(alias),
+                    None,
                 )
             })
             .collect::<Vec<_>>()
@@ -15166,6 +15167,7 @@ fn only_values_at_or_under_the_alias_take_the_aliased_decision() {
             &FileHasher::new(),
             &pn,
             aliased,
+            None,
         )
         .decision
     };
@@ -15436,6 +15438,7 @@ fn out_dir_decision_for_files(
         &EnvDepPaths::new(None, &source_files),
         file_hasher,
         &PathNormalizer::from_env(Some(&workspace)),
+        None,
         None,
     )
     .decision
@@ -26022,6 +26025,72 @@ fn a_compile_first_registry_unit_keys_like_a_key_first_one() {
     let mixed_unremapped = compute_cache_key(&args, &hasher, &normalizer, &env).unwrap();
     assert_ne!(mixed, key_first);
     assert_ne!(mixed, mixed_unremapped);
+}
+
+/// A registry unit that reads `CARGO_MANIFEST_DIR` keys it by its place under
+/// the registry's sources, so a machine whose Cargo home is elsewhere gets
+/// the same key. One whose outputs named that directory keys the value as
+/// it is ([`RegistryEnvScope`]), per home again.
+#[test]
+fn a_registry_units_manifest_dir_keys_alike_under_another_cargo_home() {
+    let _lock = key_test_lock();
+    if get_rustc_version(Path::new("rustc")).is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let key_in = |home: &str| {
+        let package = registry_package(&root.join(home));
+        std::fs::write(package.join("README.md"), "Docs.\n").unwrap();
+        std::fs::write(
+            package.join("src/lib.rs"),
+            "mod inner;\npub const README: &str = \
+             include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README.md\"));\n",
+        )
+        .unwrap();
+        let source = package.join("src/lib.rs");
+        let invocation = client_invocation(
+            &package,
+            &[
+                ("OUT_DIR", None),
+                ("CARGO_MANIFEST_DIR", Some(package.as_os_str())),
+            ],
+        );
+        let args = RustcArgs::parse_for(
+            &[
+                "rustc".into(),
+                "--crate-name".into(),
+                "lanepkg".into(),
+                source.to_str().unwrap().into(),
+                "--crate-type=rlib".into(),
+                "--edition=2021".into(),
+            ],
+            &invocation,
+        )
+        .unwrap();
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &args,
+            &FileHasher::new_for(&invocation),
+            &PathNormalizer::empty(),
+            &KeyEnv::from_parts(std::iter::empty::<(&str, &str)>(), Some(package.clone())),
+        );
+        clear_host_neutral_decision();
+        (key.unwrap(), outputs)
+    };
+
+    let (one, outputs) = key_in("h1");
+    let (two, _) = key_in("h2");
+    assert_eq!(one, two, "the Cargo home is no part of the key");
+    assert!(outputs.registry_env_portable);
+    assert!(!outputs.binds_manifest_dir);
+
+    let _bound = RegistryEnvScope::enter(true);
+    let (bound_one, outputs) = key_in("h1");
+    assert!(!outputs.registry_env_portable);
+    assert!(outputs.binds_manifest_dir);
+    let (bound_two, _) = key_in("h2");
+    assert_ne!(bound_one, bound_two, "a bound unit keys its own directory");
+    assert_ne!(bound_one, one);
 }
 
 #[test]
