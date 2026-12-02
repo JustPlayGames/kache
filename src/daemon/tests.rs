@@ -1915,6 +1915,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         remote_error: None,
         disabled: false,
         cache_executables: false,
+        remote_upload_programs: true,
         native_runtime_warmup: true,
         cache_cc_links: false,
         trust_codegen_backends: false,

@@ -166,6 +166,7 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
+        remote_upload_programs: true,
         cache_cc_links: false,
         trust_codegen_backends: false,
         target_liveness: false,

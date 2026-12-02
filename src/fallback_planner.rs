@@ -576,6 +576,7 @@ mod tests {
             remote,
             disabled: false,
             cache_executables: false,
+            remote_upload_programs: true,
             cache_cc_links: false,
             trust_codegen_backends: false,
             clean_incremental: true,

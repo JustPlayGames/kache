@@ -13,6 +13,19 @@ pub(super) fn compiler_upload_enabled(config: &Config, publishes_to_remote: bool
     compiler_remote_enabled(config, publishes_to_remote) && !config.remote_readonly
 }
 
+/// Whether a rustc compile's entry goes to the remote: a library's and a
+/// build script's always, another linked program's (a binary or a test
+/// harness) only with `remote_upload_programs`. A build script is small and
+/// built alike on every machine that builds its package.
+pub(super) fn rustc_publishes_to_remote(
+    config: &Config,
+    args: &crate::args::RustcArgs,
+) -> bool {
+    config.remote_upload_programs
+        || !args.is_user_facing_executable()
+        || crate::build_script::is_build_script_compilation(args)
+}
+
 pub(super) fn maybe_enqueue_upload(
     config: &Config,
     store: &Store,
