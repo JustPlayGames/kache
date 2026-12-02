@@ -67,6 +67,9 @@ pub fn crate_type_produces_metadata(crate_type: &str) -> bool {
 pub struct RustcCompiler {
     base_dirs: Vec<String>,
     incremental_bootstrap: bool,
+    /// May a private compile take rustc's parallel front end
+    /// ([`crate::rustc_threads`])?
+    parallel_front_end: bool,
     invocation_env: crate::invocation::InvocationEnv,
 }
 
@@ -85,6 +88,7 @@ impl RustcCompiler {
         Self {
             base_dirs: Vec::new(),
             incremental_bootstrap: false,
+            parallel_front_end: true,
             invocation_env: env.clone(),
         }
     }
@@ -97,6 +101,28 @@ impl RustcCompiler {
     pub(crate) fn with_incremental_bootstrap(mut self, enabled: bool) -> Self {
         self.incremental_bootstrap = enabled;
         self
+    }
+
+    /// A compiler whose private compiles keep rustc's own front end, as a
+    /// retry after a source read the `RUSTC_BOOTSTRAP` threads set needs.
+    pub(crate) fn without_parallel_front_end(mut self) -> Self {
+        self.parallel_front_end = false;
+        self
+    }
+
+    /// Does a private compile of `parsed` with `args`, run to its end, get
+    /// `RUSTC_BOOTSTRAP=1` for rustc's parallel front end alone? Its dep-info
+    /// must then prove the source did not read it, as for the incremental
+    /// bootstrap.
+    pub(crate) fn sets_bootstrap_for_threads(&self, parsed: &RustcArgs, args: &[String]) -> bool {
+        self.parallel_front_end
+            && crate::rustc_threads::for_private_compile(
+                &self.invocation_env,
+                parsed,
+                args,
+                self.incremental_bootstrap,
+            )
+            .is_some_and(|threads| threads.bootstrap)
     }
 
     /// Does this argv invoke rustc (or clippy-driver, which wraps it)?
@@ -325,12 +351,39 @@ impl RustcCompiler {
     ) -> Result<CompileResult> {
         let path_normalizer = self.path_normalizer(parsed);
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
+        // A private incremental compile that runs to its end may take rustc's
+        // parallel front end (`KACHE_RUSTC_THREADS`). A stored one never does,
+        // nor one that may stop at its dep-info for a stored artifact: its
+        // threads would hold jobserver tokens a stopped compile never gives
+        // back, and its stop must stay as cheap as it was.
+        let threads = match incremental_mode {
+            compile::IncrementalMode::PreserveIsolated { bootstrap }
+                if on_dep_info.is_none() && self.parallel_front_end =>
+            {
+                crate::rustc_threads::for_private_compile(
+                    &self.invocation_env,
+                    parsed,
+                    all_args,
+                    bootstrap,
+                )
+            }
+            _ => None,
+        };
+        let run_mode = match incremental_mode {
+            compile::IncrementalMode::PreserveIsolated { .. }
+                if threads.as_ref().is_some_and(|threads| threads.bootstrap) =>
+            {
+                compile::IncrementalMode::PreserveIsolated { bootstrap: true }
+            }
+            mode => mode,
+        };
         let injected: Vec<String> = [
             macos_oso_prefix_flag(parsed, all_args, lane),
             macos_install_name_flag(parsed, all_args, lane),
         ]
         .into_iter()
         .flatten()
+        .chain(threads.into_iter().flat_map(|threads| threads.args))
         .collect();
         let compiler_args = if injected.is_empty() {
             Cow::Borrowed(all_args)
@@ -344,7 +397,7 @@ impl RustcCompiler {
         let mut metadata_sink = match metadata_sink {
             Some(sink)
                 if matches!(
-                    incremental_mode,
+                    run_mode,
                     compile::IncrementalMode::PreserveIsolated { bootstrap: true }
                 ) =>
             {
@@ -371,7 +424,7 @@ impl RustcCompiler {
             parsed.is_user_facing_executable() && parsed.emits_link(),
             skip_remap,
             &path_normalizer,
-            incremental_mode,
+            run_mode,
             metadata_sink.as_mut(),
             on_dep_info,
             compile::StopRule::for_compile(parsed.invokes_linker()),
@@ -2323,5 +2376,110 @@ fi
         let mut others = declared_fields.clone();
         others.remove("build_script_inputs");
         assert_eq!(others, fields, "no other group moves");
+    }
+
+    /// `KACHE_RUSTC_THREADS` reaches the private compiles that run to their
+    /// end (a unit a checkout changed, an executable kept private), with
+    /// `RUSTC_BOOTSTRAP=1` on a stable rustc. A stored compile and a cold
+    /// private one that may stop at its dep-info keep rustc's own front end.
+    #[cfg(unix)]
+    #[test]
+    fn only_private_compiles_that_run_to_their_end_take_the_parallel_front_end() {
+        use crate::invocation::io::{InvocationIo, InvocationIoScope};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rustc = root.join("fixture-rustc");
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(root.join("source.rs"), "pub fn f() {}\n").unwrap();
+        kache_fs::testutil::write_executable(
+            &rustc,
+            r##"#!/bin/sh
+case "$1" in
+  --version|-vV) printf 'rustc 1.99.1 (fixture)\nrelease: 1.99.1\n'; exit 0 ;;
+  --print) exit 1 ;;
+esac
+printf '%s\n%s\n' "$*" "${RUSTC_BOOTSTRAP-unset}" > ran
+printf 'out/libfoo.rmeta: source.rs\n' > out/foo.d
+printf '' > out/libfoo.rmeta
+printf '{"$message_type":"artifact","artifact":"out/libfoo.rmeta","emit":"metadata"}\n' >&2
+"##,
+        );
+        // (the compile, KACHE_RUSTC_THREADS, the threads rustc is given)
+        for (lane, threads, given) in [
+            ("kept", Some("8"), Some("8")),
+            ("kept executable", Some("16"), Some("16")),
+            ("kept", None, None),
+            ("may stop", Some("8"), None),
+            ("cold portable", Some("8"), None),
+            ("stored", Some("8"), None),
+        ] {
+            let mut env = crate::invocation::InvocationEnv::from_parts(
+                Vec::<(std::ffi::OsString, std::ffi::OsString)>::new(),
+                Some(root.clone()),
+                None,
+                root.clone(),
+            );
+            env.set("KACHE_CACHE_DIR", root.join("cache"));
+            if let Some(threads) = threads {
+                env.set(crate::rustc_threads::ENV, threads);
+            }
+            let compiler = RustcCompiler::new_for(&env);
+            let parsed = compiler
+                .parse(&[
+                    rustc.to_string_lossy().into_owned(),
+                    "source.rs".into(),
+                    "--crate-name=foo".into(),
+                    "--crate-type=rlib".into(),
+                    "--out-dir".into(),
+                    "out".into(),
+                    "--emit=dep-info,metadata".into(),
+                ])
+                .unwrap();
+            let io = InvocationIo::from_files(
+                std::fs::File::open("/dev/null").unwrap(),
+                std::fs::File::create(root.join("stdout")).unwrap(),
+                std::fs::File::create(root.join("stderr")).unwrap(),
+                None,
+            );
+            let _scope = InvocationIoScope::enter(io);
+            let mut carry_on = || true;
+            let args = &parsed.all_args;
+            let result = match lane {
+                "kept" => compiler.execute_preserving_incremental(&parsed, args),
+                "kept executable" => {
+                    compiler.execute_passthrough_preserving_incremental(&parsed, args)
+                }
+                "may stop" => compiler.execute_preserving_incremental_until_dep_info(
+                    &parsed,
+                    args,
+                    &mut carry_on,
+                ),
+                "cold portable" => {
+                    compiler.execute_portable_incremental(&parsed, args, Some(&mut carry_on))
+                }
+                "stored" => compiler.execute_streaming(&parsed),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            assert_eq!(result.exit_code, 0, "{lane}: {}", result.stderr);
+            let ran = std::fs::read_to_string(root.join("ran")).unwrap();
+            let (command, bootstrap) = ran.trim_end().split_once('\n').unwrap();
+            match given {
+                Some(count) => {
+                    assert!(
+                        command.contains(&format!("-Zthreads={count} -Zallow-features=")),
+                        "{lane} with {threads:?}: {command}"
+                    );
+                    assert_eq!(bootstrap, "1", "{lane}: stable rustc takes -Z");
+                }
+                None => {
+                    assert!(
+                        !command.contains("-Zthreads"),
+                        "{lane} with {threads:?}: {command}"
+                    );
+                    assert_eq!(bootstrap, "unset", "{lane}: no bootstrap without threads");
+                }
+            }
+        }
     }
 }

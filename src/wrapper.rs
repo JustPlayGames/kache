@@ -10478,24 +10478,32 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     let mut compiler = RustcCompiler::new_for(args.invocation_env())
         .with_base_dirs(config.base_dirs.clone())
         .with_incremental_bootstrap(lease.worktree_bootstrap());
+    // The `RUSTC_BOOTSTRAP=1` rustc's parallel front end needs on a stable
+    // compiler is an override too: the same proof and retry apply.
+    let mut bootstrapped =
+        lease.worktree_bootstrap() || compiler.sets_bootstrap_for_threads(args, &compiler_args);
     let rebuilt_package = args.invocation_env().var("CARGO_PKG_NAME").ok();
     // Only this attempt's dep-info may prove that source read our override.
-    if lease.worktree_bootstrap() && !clear_incremental_bootstrap_dep_info(args) {
-        if !lease.decline_worktree_bootstrap() {
-            let _ = lease.finish(CompileOutcome::Abnormal);
-            return passthrough_with_event(
-                config,
-                args,
-                crate_name,
-                root,
-                start,
-                "cannot prepare private bootstrap dep-info",
-                key_record,
-            );
+    if bootstrapped && !clear_incremental_bootstrap_dep_info(args) {
+        if lease.worktree_bootstrap() {
+            if !lease.decline_worktree_bootstrap() {
+                let _ = lease.finish(CompileOutcome::Abnormal);
+                return passthrough_with_event(
+                    config,
+                    args,
+                    crate_name,
+                    root,
+                    start,
+                    "cannot prepare private bootstrap dep-info",
+                    key_record,
+                );
+            }
+            compiler_args = lease.compiler_args(args);
         }
-        compiler_args = lease.compiler_args(args);
-        compiler =
-            RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
+        compiler = RustcCompiler::new_for(args.invocation_env())
+            .with_base_dirs(config.base_dirs.clone())
+            .without_parallel_front_end();
+        bootstrapped = false;
     }
     let mut compile =
         if kind == crate::incremental_policy::LeaseKind::Immediate || lease.worktree_portable() {
@@ -10504,7 +10512,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
             compiler.execute_preserving_incremental(args, &compiler_args)
         };
     if compile.is_ok()
-        && lease.worktree_bootstrap()
+        && bootstrapped
         && emitted_dep_info(args).is_some_and(|info| {
             info.env_deps
                 .iter()
@@ -10514,7 +10522,10 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         let cleared = compile
             .as_ref()
             .is_ok_and(|result| discard_bootstrap_outputs(&result.artifacts));
-        if !cleared || !lease.decline_worktree_bootstrap() {
+        // A seeded attempt also retires the state it imported; the
+        // checkout's own state stays for a compile that only had threads.
+        let seeded = lease.worktree_bootstrap();
+        if !cleared || (seeded && !lease.decline_worktree_bootstrap()) {
             let _ = lease.finish(CompileOutcome::Abnormal);
             return passthrough_with_event(
                 config,
@@ -10526,9 +10537,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
                 key_record,
             );
         }
-        compiler_args = lease.compiler_args(args);
-        let native =
-            RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
+        if seeded {
+            compiler_args = lease.compiler_args(args);
+        }
+        let native = RustcCompiler::new_for(args.invocation_env())
+            .with_base_dirs(config.base_dirs.clone())
+            .without_parallel_front_end();
         compile = if kind == crate::incremental_policy::LeaseKind::Immediate {
             native.execute_passthrough_preserving_incremental(args, &compiler_args)
         } else {

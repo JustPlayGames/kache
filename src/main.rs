@@ -75,6 +75,7 @@ mod remote_plan;
 mod remote_resilience;
 mod report;
 mod run_diff;
+mod rustc_threads;
 mod savings;
 mod scheduler;
 mod service;

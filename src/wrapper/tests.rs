@@ -3530,6 +3530,107 @@ fn bootstrap_retry_requires_fresh_dep_info_and_retires_discarded_outputs() {
     assert!(!discard_bootstrap_outputs(&artifacts));
 }
 
+/// A stable rustc's parallel front end needs `RUSTC_BOOTSTRAP=1`, which a
+/// source may read (`option_env!`): its dep-info then names it, and the
+/// compile runs again without threads, so the outputs and the dep-info Cargo
+/// fingerprints are a normal build's. A source that does not read it keeps
+/// the threaded compile.
+#[cfg(unix)]
+#[test]
+fn a_threaded_compile_whose_source_reads_the_bootstrap_runs_again_without_threads() {
+    let _lock = crate::test_support::process_state_test_lock();
+    for reads in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("target/debug");
+        let deps = profile.join("deps");
+        let incremental = profile.join("incremental");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::create_dir(&incremental).unwrap();
+        let source = dir.path().join("lib.rs");
+        std::fs::write(&source, "pub fn answer() -> u8 { 42 }\n").unwrap();
+        let runs = dir.path().join("runs");
+        let rustc = dir.path().join("rustc");
+        let mut env = crate::invocation::InvocationEnv::capture();
+        env.set(crate::rustc_threads::ENV, "8");
+        env.remove("RUSTC_BOOTSTRAP");
+        let mut args = RustcArgs::parse_for(
+            &[
+                rustc.display().to_string(),
+                "--crate-name".to_string(),
+                "adaptive_fixture".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                source.display().to_string(),
+                "--out-dir".to_string(),
+                deps.display().to_string(),
+                "--emit=dep-info,metadata".to_string(),
+                "-Cextra-filename=-1234abcd".to_string(),
+                format!("-Cincremental={}", incremental.display()),
+            ],
+            &env,
+        )
+        .unwrap();
+        args.is_primary = true;
+        let dep_info = args.dep_info_path().unwrap();
+        kache_fs::testutil::write_executable(
+            &rustc,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  --version|-vV) printf 'rustc 1.99.1 (fixture)\nrelease: 1.99.1\n'; exit 0 ;;
+  --print) exit 1 ;;
+esac
+threads=none
+for arg in "$@"; do
+    case "$arg" in
+        -Zthreads=*) threads=${{arg#-Zthreads=}} ;;
+    esac
+done
+printf '%s %s\n' "$threads" "${{RUSTC_BOOTSTRAP-unset}}" >> '{runs}'
+printf 'out: {source}\n' > '{dep_info}'
+if [ {reads} = true ] && [ -n "${{RUSTC_BOOTSTRAP-}}" ]; then
+    printf '# env-dep:RUSTC_BOOTSTRAP=%s\n' "$RUSTC_BOOTSTRAP" >> '{dep_info}'
+fi
+printf 'metadata' > '{rmeta}'
+"#,
+                runs = runs.display(),
+                source = source.display(),
+                dep_info = dep_info.display(),
+                rmeta = deps.join("libadaptive_fixture-1234abcd.rmeta").display(),
+            ),
+        );
+        let config = test_config(dir.path().join("cache"));
+        let unit = AdaptiveUnit::eligible(&args, &adaptive_policy_guard(&config)).unwrap();
+        let exit = adaptive_incremental_with_event(
+            &config,
+            &args,
+            "adaptive_fixture",
+            &dir.path().display().to_string(),
+            std::time::Instant::now(),
+            unit.try_immediate().unwrap(),
+            "adaptive passthrough",
+            None,
+            KeyEventRecord::default(),
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "source reads the bootstrap: {reads}");
+        // (threads, RUSTC_BOOTSTRAP) of each rustc run
+        let expected = if reads { "8 1\nnone unset\n" } else { "8 1\n" };
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap(),
+            expected,
+            "source reads the bootstrap: {reads}"
+        );
+        assert!(
+            !std::fs::read_to_string(&dep_info)
+                .unwrap()
+                .contains("RUSTC_BOOTSTRAP"),
+            "Cargo must fingerprint a normal build's dep-info"
+        );
+        assert!(deps.join("libadaptive_fixture-1234abcd.rmeta").is_file());
+    }
+}
+
 #[test]
 fn adaptive_metadata_delivery_failure_retires_private_state_without_retry() {
     let _lock = crate::test_support::process_state_test_lock();

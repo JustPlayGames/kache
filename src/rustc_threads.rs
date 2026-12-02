@@ -1,0 +1,187 @@
+//! rustc's parallel front end for private incremental compiles
+//! (`KACHE_RUSTC_THREADS`).
+//!
+//! `KACHE_RUSTC_THREADS=N` (2 to [`MAX_THREADS`]) gives `-Zthreads=N` to the
+//! compiles kache runs to their end on a private incremental lane: a unit a
+//! checkout changed and the units built on it, the compiles an edit waits
+//! for. A compile kache stores is never touched, so no store entry, key or
+//! fingerprint differs from a build without the setting: `-Z threads` is left
+//! out of every key already, and what this adds never reaches one. Nor is a
+//! cold private compile that may stop at its dep-info for a stored artifact.
+//!
+//! The parallel front end does not write the same metadata bytes twice (the
+//! crate hash stays the same), which is one more reason its outputs stay
+//! private.
+//!
+//! The front end's threads take jobserver tokens, so the build's `-j` still
+//! bounds the machine's threads. A compile that chooses its own thread count
+//! keeps it.
+//!
+//! On a toolchain that is not a nightly, `-Z` needs `RUSTC_BOOTSTRAP`. When
+//! neither the caller nor kache's worktree seeding set it, the compile gets
+//! `RUSTC_BOOTSTRAP=1` in its own environment, never in the one kache keys,
+//! with `-Zallow-features=`, so a source that names a `#![feature]` fails as it
+//! fails without the setting. A source that reads `RUSTC_BOOTSTRAP` itself
+//! (`env!`, `option_env!`) names it in its dep-info: as for the incremental
+//! bootstrap, its metadata is held back until the dep-info proves the source
+//! did not, and a compile whose source did is discarded and run again
+//! without threads.
+
+use crate::args::RustcArgs;
+use crate::invocation::InvocationEnv;
+
+/// The variable that turns the parallel front end on, with its thread count.
+pub(crate) const ENV: &str = "KACHE_RUSTC_THREADS";
+
+/// The most threads one compile is given.
+pub(crate) const MAX_THREADS: u32 = 64;
+
+/// What a private compile gets: arguments after its own, and whether its
+/// child needs `RUSTC_BOOTSTRAP=1` for them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Threads {
+    pub(crate) args: Vec<String>,
+    pub(crate) bootstrap: bool,
+}
+
+/// The thread count `value` asks for: 2 or more, at most [`MAX_THREADS`].
+pub(crate) fn count(value: Option<&str>) -> Option<u32> {
+    let threads: u32 = value?.trim().parse().ok()?;
+    (threads >= 2).then_some(threads.min(MAX_THREADS))
+}
+
+/// The thread count the invocation's environment asks for.
+pub(crate) fn configured(env: &InvocationEnv) -> Option<u32> {
+    count(env.var(ENV).ok().as_deref())
+}
+
+/// What a private compile of `parsed` with `args` (the arguments it will
+/// run with) gets, `bootstrap` saying whether kache sets `RUSTC_BOOTSTRAP=1`
+/// for it already. `None`: nothing to add.
+pub(crate) fn for_private_compile(
+    env: &InvocationEnv,
+    parsed: &RustcArgs,
+    args: &[String],
+    bootstrap: bool,
+) -> Option<Threads> {
+    let threads = configured(env)?;
+    parsed.crate_name.as_ref()?;
+    if parsed.runs_parallel_frontend() || chooses(args, "threads") {
+        return None;
+    }
+    let caller_bootstrap = env
+        .var_os("RUSTC_BOOTSTRAP")
+        .is_some_and(|value| !value.is_empty());
+    // Clippy's driver reports its own version: ask the rustc under it.
+    let compiler = parsed.inner_rustc.as_deref().unwrap_or(&parsed.rustc);
+    let nightly = crate::cache_key::rustc_version_text_for(compiler, env)
+        .as_deref()
+        .and_then(accepts_unstable)?;
+    Some(plan(
+        threads,
+        args,
+        nightly || caller_bootstrap || bootstrap,
+    ))
+}
+
+/// The arguments for `threads` threads; `unstable_allowed`: the compile
+/// accepts `-Z` already.
+fn plan(threads: u32, args: &[String], unstable_allowed: bool) -> Threads {
+    let mut added = vec![format!("-Zthreads={threads}")];
+    if !unstable_allowed && !chooses(args, "allow-features") {
+        added.push("-Zallow-features=".into());
+    }
+    Threads {
+        args: added,
+        bootstrap: !unstable_allowed,
+    }
+}
+
+/// Whether `rustc -vV`'s text is a toolchain that takes `-Z` as it is: a
+/// nightly or a local build. `None` when the text names no release.
+fn accepts_unstable(version: &str) -> Option<bool> {
+    let release = version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .or_else(|| version.split_whitespace().nth(1))?;
+    Some(release.contains("-nightly") || release.contains("-dev"))
+}
+
+/// Whether `args` set the `-Z` option `name` (`-Zname…` or `-Z name…`).
+fn chooses(args: &[String], name: &str) -> bool {
+    let names = |value: &str| {
+        let option = value.split_once('=').map_or(value, |(option, _)| option);
+        option.replace('_', "-") == name
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-Z" {
+            if iter.next().is_some_and(|value| names(value)) {
+                return true;
+            }
+        } else if let Some(value) = arg.strip_prefix("-Z")
+            && names(value)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_count_is_two_or_more_and_capped() {
+        assert_eq!(count(None), None);
+        assert_eq!(count(Some("")), None);
+        assert_eq!(count(Some("0")), None);
+        assert_eq!(count(Some("1")), None, "one thread is rustc's own default");
+        assert_eq!(count(Some(" 8 ")), Some(8));
+        assert_eq!(count(Some("1000")), Some(MAX_THREADS));
+        assert_eq!(count(Some("eight")), None);
+    }
+
+    #[test]
+    fn a_stable_compile_gets_bootstrap_and_no_features() {
+        let stable = plan(8, &args(&["--crate-name", "a"]), false);
+        assert_eq!(stable.args, args(&["-Zthreads=8", "-Zallow-features="]));
+        assert!(stable.bootstrap);
+        let seeded = plan(8, &args(&["-Zallow-features=", "--crate-name", "a"]), false);
+        assert_eq!(
+            seeded.args,
+            args(&["-Zthreads=8"]),
+            "a feature list the compile has stays its own"
+        );
+        let nightly = plan(16, &args(&["--crate-name", "a"]), true);
+        assert_eq!(nightly.args, args(&["-Zthreads=16"]));
+        assert!(!nightly.bootstrap);
+    }
+
+    #[test]
+    fn options_are_found_in_both_spellings() {
+        assert!(chooses(&args(&["-Zthreads=4"]), "threads"));
+        assert!(chooses(&args(&["-Z", "threads=4"]), "threads"));
+        assert!(!chooses(&args(&["-Zthreads-count=4"]), "threads"));
+        assert!(chooses(
+            &args(&["-Z", "allow_features=a"]),
+            "allow-features"
+        ));
+        assert!(!chooses(&args(&["--cfg", "threads"]), "threads"));
+    }
+
+    #[test]
+    fn nightly_and_local_toolchains_take_unstable_options() {
+        let stable = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\nrelease: 1.99.1\n";
+        let nightly = "rustc 1.101.0-nightly (8006091eb 2026-10-17)\nrelease: 1.101.0-nightly\n";
+        assert_eq!(accepts_unstable(stable), Some(false));
+        assert_eq!(accepts_unstable(nightly), Some(true));
+        assert_eq!(accepts_unstable("rustc 1.102.0-dev"), Some(true));
+        assert_eq!(accepts_unstable(""), None);
+    }
+}
