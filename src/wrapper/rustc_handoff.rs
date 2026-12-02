@@ -327,7 +327,10 @@ fn hand_off_staged(
         stdout: handoff.stdout.to_string(),
         stderr: handoff.stderr.to_string(),
         compile_time_ms: handoff.compile_time_ms,
-        publishes_to_remote: super::compiler_upload_enabled(config, true),
+        publishes_to_remote: super::compiler_upload_enabled(
+            config,
+            super::rustc_publishes_to_remote(config, handoff.args),
+        ),
         event,
         memo: None,
         rustc: Some(RustcPublish {

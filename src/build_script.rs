@@ -172,6 +172,16 @@ pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
         .is_some()
 }
 
+/// Whether this compile links a package's build script (`build.rs`), as
+/// Cargo compiles one, launcher or not.
+pub(crate) fn is_build_script_compilation(args: &RustcArgs) -> bool {
+    build_script_output_for(
+        args,
+        args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
+    )
+    .is_some()
+}
+
 /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
 /// sets it for a `[[bin]]` and never for a build script, and from 1.100 a
 /// bin named `build-script-build` compiles under the same crate name into

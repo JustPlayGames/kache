@@ -27,6 +27,7 @@ use crate::store::{BuildClaim, EntryMeta, KeyLock, Store, StorePutResult};
 mod remote;
 use remote::{
     NegativeReply, acquire_entry, compiler_remote_enabled, compiler_upload_enabled,
+    rustc_publishes_to_remote,
     maybe_enqueue_upload,
 };
 
@@ -5879,7 +5880,7 @@ fn run_parsed_rustc(
     // Put-side admission control: the compile already ran and its outputs are
     // in place; a configured threshold may decline local retention. A writable
     // remote always reaches the store-and-upload path below.
-    if !store_admits_compile(config, compile_time_ms, true) {
+    if !store_admits_compile(config, compile_time_ms, rustc_publishes_to_remote(config, args)) {
         tracing::debug!(
             crate_name = %crate_name,
             compile_time_ms,
@@ -6161,7 +6162,13 @@ fn run_parsed_rustc(
     let store_ms = store_start.elapsed().as_millis() as u64;
 
     // 6. Queue remote publication through the shared durable upload path.
-    maybe_enqueue_upload(config, &store, &cache_key, crate_name, true);
+    maybe_enqueue_upload(
+        config,
+        &store,
+        &cache_key,
+        crate_name,
+        rustc_publishes_to_remote(config, args),
+    );
 
     record_input_prediction(config, Some(&store), args, record_closure, &key_outputs);
 

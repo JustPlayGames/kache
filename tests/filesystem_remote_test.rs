@@ -1748,6 +1748,126 @@ fn a_fresh_client_uses_the_remote_row_of_a_registry_unit() {
     assert_eq!(event["dep_info_runs"], 0, "{event}");
 }
 
+/// Whether the shared folder holds a pack for `kt` under `cache_key`.
+fn kt_pack_published(shared: &Path, cache_key: &str) -> bool {
+    shared
+        .join("artifacts/v3/packs/kt")
+        .join(format!("{cache_key}.tar.zst"))
+        .is_file()
+}
+
+/// A writer with `remote_upload_programs = false` uploads its libraries and
+/// keeps the test programs it links in its own store; by default it uploads
+/// both.
+#[test]
+fn a_writer_without_program_uploads_keeps_its_test_programs() {
+    build_kache();
+    for upload_programs in [false, true] {
+        let shared = TempDir::new().unwrap();
+        let client = Client::new(shared.path());
+        if !upload_programs {
+            let config = std::fs::read_to_string(&client.config_path).unwrap();
+            std::fs::write(
+                &client.config_path,
+                config.replace("[cache]\n", "[cache]\nremote_upload_programs = false\n"),
+            )
+            .unwrap();
+        }
+        let checkout = TempDir::new().unwrap();
+        std::fs::write(
+            checkout.path().join("lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n#[test]\nfn answers() { assert_eq!(answer(), 42); }\n",
+        )
+        .unwrap();
+        client.start_daemon();
+        // The test program first, as Cargo links one: its upload is queued
+        // before the library's.
+        let deps = checkout.path().join("t/debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let out_dir = deps.display().to_string();
+        let rustc = rustc_path();
+        let output = client.run_within_at_env(
+            Some(checkout.path()),
+            &[
+                rustc.as_str(),
+                "--crate-name",
+                "kt",
+                "--edition=2021",
+                "lib.rs",
+                "--test",
+                "--emit=dep-info,link",
+                "-C",
+                "metadata=0123456789abcdef",
+                "-C",
+                "extra-filename=-0123456789abcdef",
+                "--out-dir",
+                &out_dir,
+            ],
+            &[("CARGO_MANIFEST_DIR", checkout.path())],
+            Duration::from_secs(90),
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let program = last_kt_event(&client);
+        assert_eq!(program["result"], "miss", "{program}");
+        client.compile_unit(checkout.path(), "lib.rs", &checkout.path().join("l"), checkout.path());
+        let library = last_kt_event(&client);
+        assert_eq!(library["result"], "miss", "{library}");
+        wait_for_remote_entry(shared.path(), "kt", library["cache_key"].as_str().unwrap());
+        let program_key = program["cache_key"].as_str().unwrap().to_owned();
+        if upload_programs {
+            wait_for_remote_entry(shared.path(), "kt", &program_key);
+        }
+        client.stop_daemon_and_wait();
+        assert_eq!(
+            kt_pack_published(shared.path(), &program_key),
+            upload_programs,
+            "remote_upload_programs = {upload_programs}"
+        );
+
+        // A build script, linked as Cargo links one, goes up either way.
+        client.start_daemon();
+        std::fs::write(checkout.path().join("build.rs"), "fn main() {}\n").unwrap();
+        let script_dir = checkout.path().join("s/debug/build/kt-0123456789abcdef");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script_out = script_dir.display().to_string();
+        let output = client.run_within_at_env(
+            Some(checkout.path()),
+            &[
+                rustc.as_str(),
+                "--crate-name",
+                "build_script_build",
+                "--edition=2021",
+                "build.rs",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "-C",
+                "metadata=0123456789abcdef",
+                "-C",
+                "extra-filename=-0123456789abcdef",
+                "--out-dir",
+                &script_out,
+            ],
+            &[("CARGO_MANIFEST_DIR", checkout.path())],
+            Duration::from_secs(90),
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let script = common::settled_events(&client.cache_dir)
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["crate_name"] == "build_script_build")
+            .expect("an event for the build script");
+        assert_eq!(script["result"], "miss", "{script}");
+        wait_for_remote_entry(
+            shared.path(),
+            "build_script_build",
+            script["cache_key"].as_str().unwrap(),
+        );
+        client.stop_daemon_and_wait();
+    }
+}
+
 /// The last event the client logged for `kt`, once its daemon has settled.
 fn last_kt_event(client: &Client) -> serde_json::Value {
     common::settled_events(&client.cache_dir)

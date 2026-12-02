@@ -515,6 +515,15 @@ pub struct Config {
     /// this on. `KACHE_REMOTE_READONLY=0` does not disable that. See
     /// [`crate::policy`].
     pub remote_readonly: bool,
+    /// Upload the outputs of compiles that link a program: a binary, or a
+    /// test harness that emits a link (default true). Off, a writer uploads
+    /// libraries (checks, rlibs and rmetas, proc macros) and build scripts,
+    /// and keeps its other programs in its own store: a program is linked
+    /// from every library its crate uses, so another machine rarely has its
+    /// key, and test programs are most of the bytes a writer would upload.
+    /// Set via `KACHE_REMOTE_UPLOAD_PROGRAMS` or
+    /// `[cache] remote_upload_programs`.
+    pub remote_upload_programs: bool,
     /// Another local store this process only reads, after its own: the
     /// directory that holds that store's `index.db`. For a CI container given
     /// the host's store through a read-only mount. A hit there is restored by
@@ -1212,6 +1221,8 @@ pub struct CacheFileConfig {
     /// design (env must not re-enable env). See [`Config::ignore_env_enabled`].
     pub ignore_env: Option<bool>,
     pub cache_executables: Option<bool>,
+    /// See [`Config::remote_upload_programs`].
+    pub remote_upload_programs: Option<bool>,
     pub cache_cc_links: Option<bool>,
     pub trust_codegen_backends: Option<bool>,
     pub target_liveness: Option<bool>,
@@ -1597,6 +1608,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_MAX_SIZE",
     "KACHE_RESTORE_MAX_SIZE",
     "KACHE_CACHE_EXECUTABLES",
+    "KACHE_REMOTE_UPLOAD_PROGRAMS",
     "KACHE_CACHE_CC_LINKS",
     "KACHE_TRUST_CODEGEN_BACKENDS",
     "KACHE_TARGET_LIVENESS",
@@ -1702,6 +1714,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_MAX_SIZE", "cache.local_max_size"),
     ("KACHE_RESTORE_MAX_SIZE", "cache.restore_max_size"),
     ("KACHE_CACHE_EXECUTABLES", "cache.cache_executables"),
+    ("KACHE_REMOTE_UPLOAD_PROGRAMS", "cache.remote_upload_programs"),
     ("KACHE_CACHE_CC_LINKS", "cache.cache_cc_links"),
     (
         "KACHE_TRUST_CODEGEN_BACKENDS",
@@ -2102,6 +2115,18 @@ impl Config {
                         .and_then(|c| c.cache.as_ref())
                         .and_then(|c| c.cache_executables)
                         .unwrap_or(default_cache_executables())
+                });
+
+        let remote_upload_programs =
+            env_or_ignored_for(invocation, "KACHE_REMOTE_UPLOAD_PROGRAMS", ignore_env)
+                .map(|v| env_flag_one_or_true(&v))
+                .unwrap_or_else(|_| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.remote_upload_programs)
+                        .unwrap_or(true)
                 });
 
         let cache_cc_links = env_or_ignored_for(invocation, "KACHE_CACHE_CC_LINKS", ignore_env)
@@ -2980,6 +3005,7 @@ impl Config {
             scheduler,
             test_lease,
             cache_executables,
+            remote_upload_programs,
             cache_cc_links,
             trust_codegen_backends,
             target_liveness,

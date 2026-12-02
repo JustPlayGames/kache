@@ -2227,6 +2227,7 @@ mod tests {
                     token: Some("secret-token".to_string()),
                 }),
                 cache_executables: Some(true),
+                remote_upload_programs: None,
                 cache_cc_links: None,
                 trust_codegen_backends: None,
                 clean_incremental: Some(false),
