@@ -6,8 +6,8 @@
 //! set time after their upload takes it from the remote for good. A local hit
 //! of an entry the writer would upload therefore sends a hint
 //! (`Request::RefreshRemote`) once the store has not seen the entry on the
-//! remote for the refresh age. The daemon queues hints in memory, checks them
-//! one at a time at a capped rate, and for each looks at the pack's upload
+//! remote for the refresh age. The daemon queues hints in memory, checks a
+//! few at once at a capped rate, and for each looks at the pack's upload
 //! time: a missing entry is uploaded as after a compile, a fresh one has its
 //! time noted, and an older one is renewed in place (the same bytes, a new
 //! upload time). Hints are not persisted: one lost with the daemon comes back
@@ -38,12 +38,13 @@ pub(crate) struct RefreshQueue {
 #[derive(Default)]
 struct Waiting {
     order: VecDeque<RefreshRemoteRequest>,
+    /// The keys waiting and the ones being checked.
     keys: HashSet<String>,
 }
 
 impl RefreshQueue {
-    /// Queue a hint. A key already waiting is not queued twice; a full queue
-    /// drops the hint.
+    /// Queue a hint. A key already waiting or being checked is not queued
+    /// again; a full queue drops the hint.
     pub(crate) fn push(&self, request: RefreshRemoteRequest) {
         let Ok(mut waiting) = self.waiting.lock() else {
             return;
@@ -75,9 +76,16 @@ impl RefreshQueue {
     fn pop(&self) -> Option<RefreshRemoteRequest> {
         let mut waiting = self.waiting.lock().ok()?;
         let request = waiting.order.pop_front()?;
-        waiting.keys.remove(&request.key);
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         Some(request)
+    }
+
+    /// The check of `key` ended: a later hit may queue it again.
+    fn finish(&self, key: &str) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.keys.remove(key);
+        }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(crate) fn stats(&self) -> kache_protocol::RefreshStats {
@@ -133,18 +141,40 @@ impl Pace {
     }
 }
 
-/// Check the queued hints one at a time, at the configured pace, until the
-/// daemon stops (the task is aborted; what waits is dropped).
+/// Checks in flight at once: a quarter of the remote's network slots
+/// (`cache.s3_concurrency`), at least one and at most eight, so demand
+/// restores keep the rest. A check is one or two round trips (a HEAD, and a
+/// copy when it renews): one at a time held a worker to about one entry a
+/// second against a remote 300 ms away, under the pace a large store needs.
+fn refresh_concurrency(s3_concurrency: u32) -> usize {
+    (s3_concurrency as usize / 4).clamp(1, 8)
+}
+
+/// Check the queued hints, a few at once ([`refresh_concurrency`]), each
+/// started at the configured pace, until the daemon stops (the task is
+/// aborted, and the checks it started with it; what waits is dropped).
 pub(super) async fn run_refresh_worker(daemon: Arc<Daemon>) {
     let mut pace = Pace::new(daemon.config.remote_refresh_per_hour, Instant::now());
+    let slots = Arc::new(tokio::sync::Semaphore::new(refresh_concurrency(
+        daemon.config.s3_concurrency,
+    )));
+    let mut checks = tokio::task::JoinSet::new();
     loop {
         let request = daemon.refresh.next().await;
         let wait = pace.take(Instant::now());
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        daemon.refresh_entry(&request).await;
-        daemon.refresh.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+            return;
+        };
+        while checks.try_join_next().is_some() {}
+        let daemon = Arc::clone(&daemon);
+        checks.spawn(async move {
+            daemon.refresh_entry(&request).await;
+            daemon.refresh.finish(&request.key);
+            drop(slot);
+        });
     }
 }
 
@@ -397,5 +427,28 @@ mod tests {
         for _ in 0..10_000 {
             assert_eq!(unlimited.take(start), Duration::ZERO);
         }
+    }
+
+    /// Checks run a few at once, so a hint for a key being checked must not
+    /// start a second check of it (a second HEAD and copy) until the first
+    /// ends.
+    #[test]
+    fn a_key_is_queued_again_only_after_its_check_ends() {
+        let hint = |key: &str| RefreshRemoteRequest {
+            key: key.repeat(64),
+            crate_name: "foo".into(),
+        };
+        let queue = RefreshQueue::default();
+        queue.push(hint("a"));
+        queue.push(hint("a"));
+        assert_eq!(queue.stats().pending, 1, "a waiting key is queued once");
+        let checking = queue.pop().expect("the hint waits");
+        queue.push(hint("a"));
+        assert!(queue.pop().is_none(), "a key being checked is not queued");
+        assert_eq!(queue.stats().pending, 1, "the check is pending");
+        queue.finish(&checking.key);
+        assert_eq!(queue.stats().pending, 0);
+        queue.push(hint("a"));
+        assert!(queue.pop().is_some(), "a key whose check ended is queued");
     }
 }
