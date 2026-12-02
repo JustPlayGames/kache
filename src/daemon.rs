@@ -8641,6 +8641,22 @@ async fn server_main(
         }
     });
 
+    // Late answers of the runtime itself: a stall the clients see as a
+    // hand-off that gets no answer shows nowhere else in this log.
+    let lag_daemon = daemon.clone();
+    tokio::spawn(crate::runtime_lag::watch(
+        crate::runtime_lag::PERIOD,
+        crate::runtime_lag::REPORT_LATE,
+        move |lag| {
+            tracing::warn!(
+                lag_ms = lag.as_millis() as u64,
+                compiles_in_flight = lag_daemon.compiles_in_flight(),
+                sweep_hint_pending = lag_daemon.gc_hint_pending.load(Ordering::Acquire),
+                "the daemon's async runtime answered late; hand-offs waited at least this long"
+            );
+        },
+    ));
+
     // Entries a miss or a download stored without an fsync
     // (`cache.deferred_durability`).
     // Short interval: until an entry is flushed every hit on it re-reads its

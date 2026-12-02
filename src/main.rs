@@ -33,6 +33,7 @@ mod incremental_policy;
 mod index_compact;
 #[cfg(target_os = "linux")]
 mod index_residency;
+mod runtime_lag;
 #[cfg(unix)]
 mod init_completions;
 #[cfg(unix)]
