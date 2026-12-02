@@ -13,13 +13,21 @@
 //!
 //! [`portable_static_archive_identity`] hashes the archive's link-relevant content
 //! for the two `ar` flavors rustc links on kache's Unix targets: GNU / SysV
-//! (Linux) and BSD / Darwin (macOS, #691). It deliberately retains every
-//! effective member name. Linkers can observe `archive(member)` through order
-//! files, map files, diagnostics, and target-specific relocation handling, and
-//! rustc preserves those names when bundling a native archive into an rlib.
-//! Ignoring path-derived `cc` member prefixes would therefore permit a false
-//! hit. Anything not proven safe returns `None`; the caller hashes a regular archive
-//! as raw bytes or refuses a thin archive.
+//! (Linux) and BSD / Darwin (macOS, #691). It retains every effective member
+//! name, less one part: the 16-hex directory hash the `cc` crate puts in front
+//! of an ELF object's name. That hash is of the source's directory, absolute
+//! when the source sits outside the package (a file a build script generated
+//! in `OUT_DIR`, so under the checkout), and it is the only byte two machines'
+//! archives of the same objects differ in. An ELF link reads members by the
+//! symbol table's offsets and writes no member name into its output; a name
+//! reaches only side outputs (`-Map`, `--trace`, `--why-extract`) and
+//! diagnostics. rustc keeps the names when it bundles the archive into an
+//! rlib, so a hit can restore an rlib whose bundled members carry another
+//! machine's hashes: the same objects in the same order under names nothing
+//! reads. Mach-O members keep their whole names (ld64 writes
+//! `archive(member)` into `N_OSO`), and so does every member of an archive
+//! that holds one. Anything not proven safe returns `None`; the caller hashes
+//! a regular archive as raw bytes or refuses a thin archive.
 //!
 //! ## What is hashed (GNU archives)
 //! - every object's exact header name token and DATA bytes, length-framed,
@@ -112,7 +120,7 @@ const AR_HEADER_LEN: usize = 60;
 /// with each other, or with any other key input. Bump
 /// the trailing version if a hashed-content definition ever changes (also bump
 /// `CACHE_KEY_VERSION`).
-const GNU_DOMAIN: &[u8] = b"kache.native-ar.gnu.member-identity.v2\0";
+const GNU_DOMAIN: &[u8] = b"kache.native-ar.gnu.member-identity.v3\0";
 const BSD_DOMAIN: &[u8] = b"kache.native-ar.bsd.member-identity.v2\0";
 
 /// Structural identity hash of a GNU or BSD `ar` static archive, or `None` to
@@ -133,7 +141,7 @@ pub fn portable_static_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity>
 /// unsafe to share when the caller links the archive itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveIdentity {
-    /// Domain-tagged digest (`gnu-ar-v2:` / `bsd-ar-v2:`).
+    /// Domain-tagged digest (`gnu-ar-v3:` / `bsd-ar-v2:`).
     pub digest: String,
     /// Some Mach-O member carries DWARF. ld64 names such a member
     /// `archive-path(member)` in the `N_OSO` debug map of a binary that links
@@ -171,6 +179,9 @@ fn gnu_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity> {
     let mut longnames: Option<&[u8]> = None;
     let mut object_members: u64 = 0;
     let mut macho_dwarf_members = false;
+    let mut macho_members = false;
+    // (header name token, effective name, Mach-O, data), in archive order.
+    let mut members: Vec<(&str, &[u8], bool, &[u8])> = Vec::new();
 
     while pos < bytes.len() {
         let header = bytes.get(pos..pos.checked_add(AR_HEADER_LEN)?)?;
@@ -247,13 +258,12 @@ fn gnu_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity> {
                 if member_index != allowed {
                     return None;
                 }
+                // Hashed once every member is read: whether its names keep
+                // `cc`'s directory hash depends on the members.
                 longnames = Some(data);
-                hasher.update(b"longnames\0");
-                hasher.update(&(data.len() as u64).to_le_bytes());
-                hasher.update(data);
             }
             Member::Object => {
-                if let Some(offset) = name.strip_prefix('/') {
+                let effective: &[u8] = if let Some(offset) = name.strip_prefix('/') {
                     let table = longnames?;
                     let offset = parse_ar_decimal(offset.as_bytes())?;
                     if offset != 0 && table.get(offset - 1) != Some(&b'\n') {
@@ -264,9 +274,10 @@ fn gnu_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity> {
                     if terminator == 0 {
                         return None;
                     }
-                } else if !name.ends_with('/') {
-                    return None;
-                }
+                    &entry[..terminator]
+                } else {
+                    name.strip_suffix('/')?.as_bytes()
+                };
                 // GNU archives can carry ELF, Mach-O, raw bitcode, or arbitrary
                 // payloads. A path-independent digest is safe only after the
                 // member has passed a bounded object-format gate: raw/wrapped
@@ -282,11 +293,9 @@ fn gnu_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity> {
                 if dwarf {
                     macho_dwarf_members = true;
                 }
-                hasher.update(b"member\0");
-                hasher.update(&(name.len() as u64).to_le_bytes());
-                hasher.update(name.as_bytes());
-                hasher.update(&(data.len() as u64).to_le_bytes());
-                hasher.update(data);
+                let macho = has_macho_magic(data);
+                macho_members |= macho;
+                members.push((name, effective, macho, data));
                 object_members += 1;
             }
         }
@@ -304,12 +313,77 @@ fn gnu_archive_identity(bytes: &[u8]) -> Option<ArchiveIdentity> {
     if object_members == 0 {
         return None;
     }
+    // Names lose `cc`'s directory hash only where nothing can read them: an
+    // archive of ELF objects alone (see the module docs).
+    let drop_cc_hash = !macho_members;
+    if let Some(table) = longnames {
+        hash_long_name_table(&mut hasher, table, drop_cc_hash);
+    }
+    for (token, effective, macho, data) in members {
+        if macho || !drop_cc_hash {
+            hasher.update(b"member\0");
+            hasher.update(&(token.len() as u64).to_le_bytes());
+            hasher.update(token.as_bytes());
+        } else {
+            let name = without_cc_dir_hash(effective);
+            hasher.update(b"elf-member\0");
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name);
+        }
+        hasher.update(&(data.len() as u64).to_le_bytes());
+        hasher.update(data);
+    }
     // Tagged so a portable digest can never even textually collide with the
     // plain-hex whole-file fallback (no reliance on blake3 collision resistance).
     Some(ArchiveIdentity {
-        digest: format!("gnu-ar-v2:{}", hasher.finalize().to_hex()),
+        digest: format!("gnu-ar-v3:{}", hasher.finalize().to_hex()),
         macho_dwarf_members,
     })
+}
+
+/// `name` without the directory hash the `cc` crate prefixes to an object
+/// (`d211ce1df265d92f-avx2_mmm_i32_8x8.o`): 16 lowercase hex digits and a
+/// dash. `cc` hashes the source's directory, relative to the package when
+/// the source is in it, else absolute: a source a build script generated
+/// under `OUT_DIR` gives every checkout and machine its own hash. Any other
+/// name is returned whole.
+fn without_cc_dir_hash(name: &[u8]) -> &[u8] {
+    match name.split_at_checked(17) {
+        Some((prefix, rest))
+            if !rest.is_empty()
+                && prefix[16] == b'-'
+                && prefix[..16]
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)) =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
+
+/// Fold a GNU `//` table: whole, or, with `drop_cc_hash`, entry by entry
+/// (`name/\n`) with each name less `cc`'s directory hash, then any bytes
+/// after the last entry as they are. The two forms never share a token.
+fn hash_long_name_table(hasher: &mut blake3::Hasher, table: &[u8], drop_cc_hash: bool) {
+    if !drop_cc_hash {
+        hasher.update(b"longnames\0");
+        hasher.update(&(table.len() as u64).to_le_bytes());
+        hasher.update(table);
+        return;
+    }
+    hasher.update(b"longnames-entries\0");
+    let mut rest = table;
+    while let Some(end) = rest.windows(2).position(|bytes| bytes == b"/\n") {
+        let name = without_cc_dir_hash(&rest[..end]);
+        hasher.update(b"entry\0");
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name);
+        rest = &rest[end + 2..];
+    }
+    hasher.update(b"tail\0");
+    hasher.update(&(rest.len() as u64).to_le_bytes());
+    hasher.update(rest);
 }
 
 /// The BSD / Darwin arm (#691). See "What is hashed (BSD / Darwin archives)"
@@ -1633,7 +1707,7 @@ fn parse_ar_decimal(field: &[u8]) -> Option<usize> {
 
 /// Domain of [`stripped_link_archive_identity`]: never equal to an exact
 /// digest, a fallback or another key input.
-const GNU_STRIPPED_LINK_DOMAIN: &[u8] = b"kache.native-ar.gnu.stripped-link.v1\0";
+const GNU_STRIPPED_LINK_DOMAIN: &[u8] = b"kache.native-ar.gnu.stripped-link.v2\0";
 
 /// Identity of a GNU archive of ELF objects for a link that strips debug
 /// information (`-C strip=debuginfo` or `strip=symbols` on an ELF target,
@@ -1651,8 +1725,8 @@ const GNU_STRIPPED_LINK_DOMAIN: &[u8] = b"kache.native-ar.gnu.stripped-link.v1\0
 /// bytes.
 ///
 /// Hashed: the archive as [`gnu_archive_identity`] proves it (every check of
-/// that arm must pass first), with each member's date and exact name token and
-/// the `//` table as there; the symbol table as its names and the member each
+/// that arm must pass first), with each member's date, its name less `cc`'s
+/// directory hash and the `//` table the same way (every member is ELF here); the symbol table as its names and the member each
 /// one names (its raw offsets move when a member's debug sections change
 /// size); each object as [`elf_link_identity`]: everything but the content,
 /// size and offset of its debug sections and of the relocations that apply to
@@ -1672,6 +1746,10 @@ pub fn stripped_link_archive_identity(bytes: &[u8]) -> Option<String> {
         members.push((pos, name, mtime, data));
         pos = data_start.checked_add(size)?.checked_add(size & 1)?;
     }
+    let longnames = members
+        .iter()
+        .find(|(_, name, ..)| matches!(classify(name), Member::LongNameTable))
+        .map(|(.., data)| *data);
     let object_ordinal = |offset: usize| -> Option<u64> {
         let index = members.iter().position(|(start, ..)| *start == offset)?;
         matches!(classify(members[index].1), Member::Object).then_some(index as u64)
@@ -1719,20 +1797,25 @@ pub fn stripped_link_archive_identity(bytes: &[u8]) -> Option<String> {
                     return None;
                 }
             }
-            Member::LongNameTable => {
-                hasher.update(b"longnames\0");
-                hasher.update(&(data.len() as u64).to_le_bytes());
-                hasher.update(data);
-            }
+            Member::LongNameTable => hash_long_name_table(&mut hasher, data, true),
             Member::Object => {
-                hasher.update(b"member\0");
-                hasher.update(&(name.len() as u64).to_le_bytes());
-                hasher.update(name.as_bytes());
+                // `gnu_archive_identity` proved every `/N` names an entry.
+                let effective = match name.strip_prefix('/') {
+                    Some(offset) => {
+                        let entry = longnames?.get(parse_ar_decimal(offset.as_bytes())?..)?;
+                        &entry[..entry.windows(2).position(|bytes| bytes == b"/\n")?]
+                    }
+                    None => name.strip_suffix('/')?.as_bytes(),
+                };
+                let effective = without_cc_dir_hash(effective);
+                hasher.update(b"elf-member\0");
+                hasher.update(&(effective.len() as u64).to_le_bytes());
+                hasher.update(effective);
                 hasher.update(&elf_link_identity(data)?);
             }
         }
     }
-    Some(format!("gnu-ar-strip-v1:{}", hasher.finalize().to_hex()))
+    Some(format!("gnu-ar-strip-v2:{}", hasher.finalize().to_hex()))
 }
 
 /// Whether an ELF section of this name holds debug information a
@@ -2812,7 +2895,7 @@ mod tests {
         );
 
         let digest = gnu_archive_hash(&a).expect("GNU arm claims a real `ar crs` layout");
-        assert!(digest.starts_with("gnu-ar-v2:"));
+        assert!(digest.starts_with("gnu-ar-v3:"));
         assert_eq!(portable_static_archive_hash(&a), Some(digest.clone()));
 
         // The same members archived from another directory hash the same.
@@ -3030,9 +3113,9 @@ mod tests {
     }
 
     #[test]
-    fn identical_content_different_member_names_hash_differ() {
-        // Member names remain observable after rustc bundles this archive into
-        // an rlib, so even same-length cc path prefixes must re-key.
+    fn elf_members_named_with_other_cc_dir_hashes_hash_equal() {
+        // Two machines' builds of the same generated sources: cc hashed each
+        // object's absolute OUT_DIR into its name, and nothing else differs.
         let obj1 = b"\x7fELF-object-one-contents";
         let obj2 = b"\x7fELF-object-two-contents!"; // even len
         let clone_a = archive(&[
@@ -3049,10 +3132,57 @@ mod tests {
         ]);
         let ha = portable_static_archive_hash(&clone_a).expect("clone-a parses");
         let hb = portable_static_archive_hash(&clone_b).expect("clone-b parses");
+        assert_eq!(ha, hb, "cc's directory hash is no part of an ELF archive's identity");
+
+        // The rest of each name, and which member it names, still are.
+        let renamed = archive(&[
+            ("/", SYMTAB),
+            ("//", b"4af22b2a007cb61a-a.o/\n4af22b2a007cb61a-c.o/\n"),
+            ("/0", obj1),
+            ("/22", obj2),
+        ]);
+        let swapped = archive(&[
+            ("/", SYMTAB),
+            ("//", b"4af22b2a007cb61a-a.o/\n4af22b2a007cb61a-b.o/\n"),
+            ("/22", obj1),
+            ("/0", obj2),
+        ]);
+        let unprefixed = archive(&[
+            ("/", SYMTAB),
+            ("//", b"cafca65b3467684e_a.o/\ncafca65b3467684e-b.o/\n"),
+            ("/0", obj1),
+            ("/22", obj2),
+        ]);
+        for other in [&renamed, &swapped, &unprefixed] {
+            assert_ne!(ha, portable_static_archive_hash(other).expect("parses"));
+        }
+    }
+
+    #[test]
+    fn macho_members_keep_cc_dir_hash_in_their_names() {
+        // ld64 names `archive(member)` in N_OSO, so a GNU-format archive that
+        // holds a Mach-O object keeps every name whole.
+        let object = no_debug_macho(b"code");
+        let a = archive(&[("//", b"cafca65b3467684e-a.o/\n"), ("/0", &object)]);
+        let b = archive(&[("//", b"4af22b2a007cb61a-a.o/\n"), ("/0", &object)]);
         assert_ne!(
-            ha, hb,
-            "effective member names are part of archive identity"
+            portable_static_archive_hash(&a).expect("a parses"),
+            portable_static_archive_hash(&b).expect("b parses"),
         );
+    }
+
+    #[test]
+    fn cc_dir_hash_is_dropped_only_in_its_exact_shape() {
+        for (name, stripped) in [
+            (&b"d211ce1df265d92f-avx2_mmm_i32_8x8.o"[..], &b"avx2_mmm_i32_8x8.o"[..]),
+            (b"d211ce1df265d92f-", b"d211ce1df265d92f-"),
+            (b"D211CE1DF265D92F-x.o", b"D211CE1DF265D92F-x.o"),
+            (b"d211ce1df265d92-x.o", b"d211ce1df265d92-x.o"),
+            (b"d211ce1df265d92g-x.o", b"d211ce1df265d92g-x.o"),
+            (b"x.o", b"x.o"),
+        ] {
+            assert_eq!(without_cc_dir_hash(name), stripped, "{}", String::from_utf8_lossy(name));
+        }
     }
 
     #[test]
@@ -3151,7 +3281,7 @@ mod tests {
         assert!(
             portable_static_archive_hash(&a)
                 .unwrap()
-                .starts_with("gnu-ar-v2:"),
+                .starts_with("gnu-ar-v3:"),
             "portable digest must be textually distinct from the whole-file fallback"
         );
     }
@@ -4306,7 +4436,7 @@ mod tests {
         assert!(
             portable_static_archive_hash(&gnu)
                 .unwrap()
-                .starts_with("gnu-ar-v2:")
+                .starts_with("gnu-ar-v3:")
         );
 
         // STABS entries stay name/time-sensitive in ld64 and fall back, with
@@ -4781,7 +4911,7 @@ mod tests {
 
     fn assert_portable_hash_shape(hash: &str) {
         let digest = hash
-            .strip_prefix("gnu-ar-v2:")
+            .strip_prefix("gnu-ar-v3:")
             .or_else(|| hash.strip_prefix("bsd-ar-v2:"))
             .expect("portable archive hash has a known domain tag");
         assert_eq!(digest.len(), 64, "portable archive hash is BLAKE3-sized");
@@ -5013,7 +5143,7 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(portable_static_archive_hash(&a), portable_static_archive_hash(&b));
         let digest = stripped_link_archive_identity(&a).expect("ELF archive");
-        assert!(digest.starts_with("gnu-ar-strip-v1:"));
+        assert!(digest.starts_with("gnu-ar-strip-v2:"));
         assert_eq!(Some(digest.clone()), stripped_link_archive_identity(&b));
         assert_ne!(Some(digest), portable_static_archive_hash(&a));
     }
