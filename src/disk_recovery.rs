@@ -125,6 +125,26 @@ pub(crate) fn wanted(config: &Config) -> bool {
         )
 }
 
+/// Empty the pool of seeds a removed checkout left beside the store
+/// ([`crate::incremental_policy::adopt_seeds`]) before any entry goes: its
+/// cap alone would keep it whole however little room is left, and a build
+/// makes the state again. A unit a receiver is copying stays.
+fn free_seed_pool(config: &Config) {
+    match crate::incremental_policy::adopt_seeds(&config.cache_dir, Path::new(""), 0) {
+        Ok(freed) if freed.evicted > 0 => tracing::info!(
+            store = %config.cache_dir.display(),
+            units = freed.evicted,
+            bytes = freed.evicted_bytes,
+            "disk recovery emptied the seed pool"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            store = %config.cache_dir.display(),
+            "disk recovery could not empty the seed pool: {error:#}"
+        ),
+    }
+}
+
 /// The daemon and detached worker share the lock and timestamp. No work is
 /// done while another collector owns this store. Never propagates a failure
 /// to the build that asked for recovery.
@@ -167,6 +187,7 @@ fn recover_with(
         );
         unrecorded().insert(config.cache_dir.clone(), now);
     }
+    free_seed_pool(config);
     let started = Instant::now();
     let goal = goal(
         config.auto_recover_min_free_bytes,

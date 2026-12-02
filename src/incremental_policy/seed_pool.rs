@@ -637,4 +637,39 @@ mod tests {
         assert_eq!((off.evicted, off.pool_bytes), (2, 0), "a cap of 0 empties the pool");
         assert!(first_compile(&root, &cache, "after-off", &keys[3]).is_none());
     }
+
+    /// Free-space recovery frees the pool first: kept seeds are a copy of
+    /// state any build makes again, so they go before a stored entry does,
+    /// and a unit a receiver is copying stays.
+    #[test]
+    #[cfg(unix)]
+    fn free_space_recovery_empties_the_pool_before_it_evicts_entries() {
+        use kache_fs::{VolumeUsage, testutil::VolumeUsageGuard};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let cache = root.join("cache");
+        let keys: Vec<String> = ["1", "2"].iter().map(|digit| digit.repeat(64)).collect();
+        let units: Vec<AdaptiveUnit> = (0..2)
+            .map(|at| landed(&root.join(format!("c{at}")), &keys[at], &[b'x'; 4096]))
+            .collect();
+        for at in 0..2 {
+            // A cap far above the pool: only the disk can empty it.
+            assert_eq!(adopt_gone(&root, &cache, &format!("c{at}"), 1 << 30).units, 1);
+        }
+        let mut config = crate::test_support::test_config(cache.clone());
+        config.auto_recover_min_free_bytes = 100;
+        let pool_root = profile(&cache, Path::new("debug")).unwrap().join(AUTO_ROOT);
+        let copying = try_lock_unit(&unit_at(&pool_root, &units[0].unit_key)).unwrap();
+
+        let roomy = VolumeUsageGuard::new(&root, Some(VolumeUsage { total: 1000, free: 900 }));
+        crate::disk_recovery::run(&config);
+        assert!(first_compile(&root, &cache, "roomy", &keys[1]).is_some(), "no pressure, no change");
+
+        drop(roomy);
+        let _full = VolumeUsageGuard::new(&root, Some(VolumeUsage { total: 1000, free: 10 }));
+        crate::disk_recovery::run(&config);
+        assert!(first_compile(&root, &cache, "full", &keys[1]).is_none(), "the pool went first");
+        drop(copying);
+        assert!(first_compile(&root, &cache, "held", &keys[0]).is_some(), "a unit being copied stayed");
+    }
 }
