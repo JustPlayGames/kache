@@ -94,6 +94,28 @@ pub enum PutIfAbsentResult {
     Unsupported,
 }
 
+/// What the store says of an object it holds ([`RemoteBackend::stat`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectStat {
+    /// When the object was last written (uploaded, or renewed in place):
+    /// the time an expiry by age counts from. `None` when the store does not
+    /// say.
+    pub written_at: Option<std::time::SystemTime>,
+    /// Its size in bytes, when the store says.
+    pub size: Option<u64>,
+}
+
+/// Outcome of [`RemoteBackend::renew`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    /// The object was written again with its own bytes: its age starts now.
+    Renewed,
+    /// No object to renew (it expired meanwhile). Nothing was written.
+    Missing,
+    /// The store cannot renew an object in place. Nothing was written.
+    Unsupported,
+}
+
 /// Outcome of [`RemoteBackend::put_if_match`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConditionalPut {
@@ -114,6 +136,23 @@ pub enum ConditionalPut {
 pub trait RemoteBackend: Send + Sync {
     /// Whether `key` exists.
     async fn head(&self, key: &str) -> Result<bool>;
+
+    /// What the store says of `key`, or `None` when it is absent. The
+    /// default asks [`Self::head`] and knows neither time nor size.
+    async fn stat(&self, key: &str) -> Result<Option<ObjectStat>> {
+        Ok(self.head(key).await?.then_some(ObjectStat {
+            written_at: None,
+            size: None,
+        }))
+    }
+
+    /// Write `key` again with the bytes it holds, so an expiry by age counts
+    /// from now, without sending them: never a body of the caller's, so an
+    /// object one writer created keeps that writer's bytes. `size` is the
+    /// object's, from [`Self::stat`]. The default cannot.
+    async fn renew(&self, _key: &str, _size: u64) -> Result<Renewal> {
+        Ok(Renewal::Unsupported)
+    }
 
     /// Fetch `key`, or `None` when it is absent.
     ///
@@ -522,6 +561,74 @@ impl RemoteBackend for OpenDalBackend {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) if self.refusal_means_absent(&error) => Ok(false),
             Err(error) => Err(self.contextual_error("HEAD", key, error)),
+        }
+    }
+
+    async fn stat(&self, key: &str) -> Result<Option<ObjectStat>> {
+        self.validate_key("HEAD", key, false)?;
+        match self.operator.stat(key).await {
+            Ok(metadata) if metadata.is_file() => Ok(Some(ObjectStat {
+                written_at: metadata.last_modified().map(std::time::SystemTime::from),
+                size: Some(metadata.content_length()),
+            })),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) if self.refusal_means_absent(&error) => Ok(None),
+            Err(error) => Err(self.contextual_error("HEAD", key, error)),
+        }
+    }
+
+    /// S3: CopyObject onto the same key (no body sent; the store keeps the
+    /// object's bytes and gives it a new upload time). Cloudflare R2 accepts
+    /// it; AWS S3 refuses a copy that changes nothing (400), which the caller
+    /// takes as a refusal. OpenDAL's copy refuses one path as source and
+    /// target, so the copier is asked for directly, with the size as its
+    /// source hint (no second HEAD). A filesystem remote: the file's
+    /// modification time moves to now.
+    async fn renew(&self, key: &str, size: u64) -> Result<Renewal> {
+        self.validate_key("RENEW", key, false)?;
+        if let Some(root) = &self.filesystem_root {
+            self.verify_write_containment(key)?;
+            let path = root.join(key);
+            return match filetime::set_file_mtime(&path, filetime::FileTime::now()) {
+                Ok(()) => Ok(Renewal::Renewed),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Renewal::Missing),
+                Err(error) => {
+                    Err(error).with_context(|| format!("renewing {}", self.describe(key)))
+                }
+            };
+        }
+        let operator = self.write_operator();
+        if operator.info().scheme() != opendal_service_s3::S3_SCHEME
+            || !operator.info().capability().copy
+        {
+            return Ok(Renewal::Unsupported);
+        }
+        let args = opendal::raw::OpCopy::from_options(
+            &operator.info().capability(),
+            opendal::options::CopyOptions {
+                source_content_length_hint: Some(size),
+                ..Default::default()
+            },
+        )
+        .map_err(|error| self.contextual_error("RENEW", key, error))?;
+        let copied = async {
+            let mut copier = operator
+                .service()
+                .copy_dyn(operator.context(), key, key, args)?;
+            match copier.close_dyn().await {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let _ = copier.abort_dyn().await;
+                    Err(error)
+                }
+            }
+        }
+        .await;
+        match copied {
+            Ok(()) => Ok(Renewal::Renewed),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Renewal::Missing),
+            Err(error) => Err(self.contextual_error("RENEW", key, error)),
         }
     }
 
@@ -1474,6 +1581,19 @@ impl PullRequestBackend {
 impl RemoteBackend for PullRequestBackend {
     async fn head(&self, key: &str) -> Result<bool> {
         Ok(self.reader.head(key).await? || self.writer.head(&self.pull_request_key(key)).await?)
+    }
+
+    async fn stat(&self, key: &str) -> Result<Option<ObjectStat>> {
+        match self.reader.stat(key).await? {
+            Some(stat) => Ok(Some(stat)),
+            None => self.writer.stat(&self.pull_request_key(key)).await,
+        }
+    }
+
+    /// Never: a pull request job may not write the base prefix, and what it
+    /// wrote under its own prefix lives only as long as the pull request.
+    async fn renew(&self, _key: &str, _size: u64) -> Result<Renewal> {
+        Ok(Renewal::Unsupported)
     }
 
     async fn get(&self, key: &str, max_bytes: Option<u64>) -> Result<Option<GetObject>> {
@@ -2455,6 +2575,42 @@ mod tests {
         assert_eq!(
             requests[0].lines().next(),
             Some("GET /bucket/nested/key HTTP/1.1")
+        );
+    }
+
+    /// Renewing an S3 object is a CopyObject of the key onto itself: the
+    /// store keeps the bytes of the writer that created it and gives them a
+    /// new upload time, and no body leaves this machine. A source the store
+    /// lost meanwhile is `Missing`, never written.
+    #[tokio::test]
+    async fn s3_wire_renews_an_object_by_copying_it_onto_itself() {
+        let copied = "<?xml version=\"1.0\"?><CopyObjectResult><ETag>\"e\"</ETag>\
+                      <LastModified>2026-12-02T00:00:00.000Z</LastModified></CopyObjectResult>";
+        let gone = "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code>\
+                    <Message>The specified key does not exist.</Message></Error>";
+        let (endpoint, requests) = mock_http_server(vec![
+            http_response("200 OK", copied),
+            http_response("404 Not Found", gone),
+        ])
+        .await;
+        let backend = anonymous_s3_backend(&endpoint);
+        let key = "artifacts/v3/packs/foo/key.tar.zst";
+
+        assert_eq!(backend.renew(key, 10).await.unwrap(), Renewal::Renewed);
+        assert_eq!(backend.renew(key, 10).await.unwrap(), Renewal::Missing);
+        let requests = requests.await.unwrap();
+        let copy = requests[0].to_ascii_lowercase();
+        assert_eq!(
+            copy.lines().next(),
+            Some("put /bucket/artifacts/v3/packs/foo/key.tar.zst http/1.1")
+        );
+        assert!(
+            copy.contains("x-amz-copy-source: bucket/artifacts/v3/packs/foo/key.tar.zst\r\n"),
+            "{copy}"
+        );
+        assert!(
+            !copy.contains("content-length:") || copy.contains("content-length: 0\r\n"),
+            "no body: {copy}"
         );
     }
 

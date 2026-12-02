@@ -15,8 +15,8 @@ pub use kache_protocol::{
     TransferDirection, TransferEvent, UploadJob,
 };
 pub use kache_protocol::{
-    GcBreakdown, GcRequest, GcRequestMode, PredictionPublishRequest, Request, Response,
-    StatsResponse,
+    GcBreakdown, GcRequest, GcRequestMode, PredictionPublishRequest, RefreshRemoteRequest,
+    Request, Response, StatsResponse,
 };
 use kunobi_daemon::Lifecycle;
 #[path = "daemon_lifecycle.rs"]
@@ -37,7 +37,7 @@ mod lifecycle_control;
 mod owner;
 pub(crate) use owner::OWNER_PID_ENV;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,8 @@ const UPLOAD_SPOOL_MAX_BYTES: u64 = 65_536;
 const UPLOAD_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[path = "daemon_capacity.rs"]
 mod capacity;
+#[path = "daemon_refresh.rs"]
+mod refresh;
 use capacity::DaemonCapacity;
 
 fn wrapper_remote_check_budget_ms(operation_secs: u64, demand_secs: u64) -> NonZeroU64 {
@@ -2038,6 +2040,11 @@ pub(crate) struct Daemon {
     /// number of hits each, written by [`Daemon::flush_hit_stamps`]. Until
     /// then the daemon's sweeps keep these entries ([`Daemon::pending_pins`]).
     pending_hit_stamps: Arc<Mutex<HashMap<String, u32>>>,
+    /// When the remote's packs were last seen uploaded (unix seconds), for
+    /// the index's `remote_put_at`; written with the hit stamps.
+    pending_remote_puts: Mutex<HashMap<String, i64>>,
+    /// Local hits' hints to keep their entries on the remote.
+    refresh: refresh::RefreshQueue,
     /// Input prediction rows' daily use stamps the daemon's own workers
     /// handed over ([`Daemon::take_prediction_touch`]), by identity with the
     /// latest read's time, written by [`Daemon::flush_hit_stamps`].
@@ -2738,6 +2745,8 @@ impl Daemon {
             events_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_predictions: Mutex::new(HashMap::new()),
             pending_hit_stamps: Arc::new(Mutex::new(HashMap::new())),
+            pending_remote_puts: Mutex::new(HashMap::new()),
+            refresh: refresh::RefreshQueue::default(),
             pending_prediction_touches: Mutex::new(HashMap::new()),
             adoption_registrar: OnceLock::new(),
             pending_adoptions: Arc::new(Mutex::new(HashSet::new())),
@@ -3518,6 +3527,7 @@ impl Daemon {
             | Request::PublishRustc(_)
             | Request::PredictionFetch(_)
             | Request::PredictionPublish(_)
+            | Request::RefreshRemote(_)
             | Request::RecordEvents(_)
             | Request::Prestage(_)
             | Request::SeedTarget(_)
@@ -3697,6 +3707,7 @@ impl Daemon {
             effective_config: Some(self.effective_config.clone()),
             publishes_pending: (self.publish_queue.progress().pending()
                 + self.events_pending.load(Ordering::Acquire)) as u64,
+            refresh: self.refresh.stats(),
         })
     }
 
@@ -4937,6 +4948,7 @@ impl Daemon {
                 // A successful PUT flips the key positive immediately:
                 // key-cache insert + negative-cache invalidation (#564).
                 self.note_key_present(&job.key, &job.crate_name).await;
+                self.note_remote_put(&job.key, (finished_at_unix_ms / 1_000) as i64);
                 if let Err(error) = remove_upload_job(&self.config, &job.key) {
                     tracing::warn!("failed to retire completed upload intent: {error:#}");
                 }
@@ -8627,6 +8639,11 @@ async fn server_main(
     }
     tracing::info!("started {} upload workers", num_workers);
 
+    // Local hits' refresh hints (`cache.remote_refresh_age_secs`): one
+    // worker, paced; what waits when the daemon stops comes back with the
+    // entries' next hits.
+    let refresh_handle = tokio::spawn(refresh::run_refresh_worker(daemon.clone()));
+
     // Publication of compiles handed off by cc wrappers: one worker thread
     // with its own store connection, fed by a bounded queue the handler
     // fills only after it holds the key lock (see `daemon_publish`).
@@ -8699,6 +8716,7 @@ async fn server_main(
             let daemon = hit_stamps_daemon.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 daemon.flush_hit_stamps();
+                daemon.flush_remote_puts();
                 daemon.flush_handed_rows();
             })
             .await;
@@ -9042,7 +9060,9 @@ async fn server_main(
     hash_rows_handle.abort();
     daemon.flush_file_hash_records();
     hit_stamps_handle.abort();
+    refresh_handle.abort();
     daemon.flush_hit_stamps();
+    daemon.flush_remote_puts();
     daemon.flush_handed_rows();
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;
@@ -10497,6 +10517,7 @@ async fn handle_connection_started_at(
             Ok(Request::PublishRustc(req)) => daemon.handle_publish_rustc(*req).await,
             Ok(Request::PredictionFetch(req)) => daemon.handle_prediction_fetch(&req).await,
             Ok(Request::PredictionPublish(req)) => daemon.handle_prediction_publish(req),
+            Ok(Request::RefreshRemote(req)) => daemon.handle_refresh_remote(req),
             Ok(Request::Shutdown) => {
                 daemon.file_hash_warmup.stop();
                 lifecycle.start_drain();
@@ -10927,6 +10948,42 @@ pub fn send_prediction_publish(
         tracing::debug!("prediction row publish not sent: {error}");
     }
 }
+
+/// Hand a local hit's refresh hint to the daemon (`Request::RefreshRemote`).
+/// Fire and forget, and no daemon is started for it: a lost hint comes back
+/// with the entry's next hit. A worker of the daemon hands it over in process.
+pub(crate) fn send_refresh_remote(config: &Config, key: &str, crate_name: &str) {
+    let request = RefreshRemoteRequest {
+        key: key.to_owned(),
+        crate_name: crate_name.to_owned(),
+    };
+    #[cfg(unix)]
+    if let Some(daemon) =
+        crate::wrapper::invocation_daemon().filter(|daemon| daemon.serves_store(&config.cache_dir))
+    {
+        daemon.handle_refresh_remote(request);
+        return;
+    }
+    let socket = config.socket_path();
+    #[cfg(unix)]
+    if !socket.exists() {
+        return;
+    }
+    let sent = serde_json::to_string(&Request::RefreshRemote(request))
+        .map_err(anyhow::Error::from)
+        .and_then(|mut line| {
+            line.push('\n');
+            send_line_fire_and_forget(&socket, line, REFRESH_HINT_SEND_WAIT)
+        });
+    if let Err(error) = sent {
+        tracing::debug!("refresh hint not sent: {error}");
+    }
+}
+
+/// How long a hit may take to hand its refresh hint to the daemon: a daemon
+/// busier than this loses the hint, which comes back with the entry's next
+/// hit, rather than make the hit wait.
+const REFRESH_HINT_SEND_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Hit stamps the daemon holds before it refuses more ([`Daemon::handle_stamp_hits`]).
 const MAX_PENDING_HIT_STAMPS: usize = 1 << 16;

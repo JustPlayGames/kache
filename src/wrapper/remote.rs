@@ -42,6 +42,38 @@ pub(super) fn maybe_enqueue_upload(
     }
 }
 
+/// After a local hit of an entry this writer would upload (the same rule as a
+/// compile's upload), ask the daemon to keep it on the remote when the store
+/// has not seen it there for `remote_refresh_age_secs`
+/// (`Request::RefreshRemote`). Only the main writable store's entries: the
+/// daemon uploads from its own store. One indexed read when not due; never
+/// waits for the daemon, and starts none.
+pub(super) fn refresh_remote_on_hit(
+    config: &Config,
+    hit_store: &Store,
+    cache_key: &str,
+    crate_name: &str,
+    publishes_to_remote: bool,
+) {
+    let age = config.remote_refresh_age_secs;
+    if age == 0
+        || !compiler_upload_enabled(config, publishes_to_remote)
+        || kache_format::is_checkout_key(cache_key)
+        || hit_store.is_read_only()
+        || hit_store.cache_dir() != config.cache_dir
+    {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    if !hit_store.remote_refresh_due(cache_key, age, now) {
+        return;
+    }
+    crate::daemon::send_refresh_remote(config, cache_key, crate_name);
+}
+
 /// Preserve each compiler path's policy for an entry published during the wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NegativeReply {

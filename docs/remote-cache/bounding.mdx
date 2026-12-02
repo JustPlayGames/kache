@@ -16,8 +16,18 @@ A remote cache grows until the store removes old objects: a lifecycle rule on S3
 
 Two rules keep the store consistent under expiry:
 
-- Expire `v3/manifests/` and `v3/packs/` with the same age. A manifest and its pack are written together and neither is rewritten, so they age together. A manifest that outlives its pack is a miss; a pack that outlives its manifest is unreachable garbage.
-- Expire by age since the object was written. Kache never rewrites an entry's manifest or pack, so a hot entry expires too and is uploaded again on the next miss. Build manifests and prediction rows are written again each time they are used, so they expire only when idle. An expired prediction row costs one dep-info pre-pass. Pick an age longer than the interval at which your builds change.
+- Expire `v3/manifests/` and `v3/packs/` with the same age. A manifest and its pack are written together, by the writer whose upload created the pack. A restore asks for the pack by its key; the manifest only lists the entry (key listings, `kache sync`). A manifest that outlives its pack is a miss, and the next writer of the entry uploads the pack again with its own manifest; a pack that outlives its manifest still restores but is missing from listings.
+- Expire by age since the object was written. Kache never rewrites the bytes of an entry's manifest or pack, so without a refresh a hot entry expires too and is uploaded again on the next miss. Build manifests and prediction rows are written again each time they are used, so they expire only when idle. An expired prediction row costs one dep-info pre-pass. Pick an age longer than the interval at which your builds change.
+
+## Keeping hot entries
+
+A writer compiles only what it misses, so an entry every machine already holds is never uploaded again, and expiry takes it from the remote for good: a new machine, or one away longer than the expiry, compiles it. `cache.remote_refresh_age_secs` closes that gap. A local hit of an entry the writer would upload (the same rule as a compile's upload: not a read-only remote, not a program with `remote_upload_programs = false`) sends the daemon a hint when the store has not seen the entry on the remote within that age. The daemon asks the remote for the pack's upload time:
+
+- missing: it uploads the entry, as after a compile;
+- uploaded within the age: it notes the time and asks again only after it;
+- older: it renews the pack in place, so its age starts again with the same bytes. On an S3 store that accepts a copy of an object onto itself (Cloudflare R2 does) that is one CopyObject request and no upload; on a filesystem remote it moves the file's modification time. The manifest is renewed too when `cache.remote_key_listing` is on. AWS S3 refuses a copy that changes nothing (the daemon logs the refusal once and stops renewing until it restarts), and GCS and OCI remotes have no renewal here. There an entry is uploaded again when a later hit finds it gone, so it can be missing for up to the refresh age after it expired.
+
+With many writers the first hit after the age renews the pack and the others find it fresh. Checks run in the background, one at a time and at most `cache.remote_refresh_per_hour` an hour; hints beyond a bounded queue are dropped and come back with the next hit. Set the age to about a third of the expiry: an entry used every other day then stays.
 
 An expired object is a miss. With `cache.remote_key_listing` on, the daemon's remote key index can report an object present for up to `cache.remote_key_cache_refresh_secs` after it expired; the fetch then misses and the crate compiles as usual.
 

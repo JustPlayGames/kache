@@ -93,6 +93,11 @@ pub enum Request {
     /// A wrapper recorded a portable row; the daemon stores it on a writable
     /// remote in the background.
     PredictionPublish(PredictionPublishRequest),
+    /// A wrapper's local hit of an entry it would upload, which the store
+    /// has not seen on the remote for the refresh age: the daemon looks in
+    /// the background and uploads or renews it. Fire-and-forget; older
+    /// daemons reject the unknown variant and nothing is refreshed.
+    RefreshRemote(RefreshRemoteRequest),
     /// A build of a target directory started: copy its recorded large
     /// executables beside their destinations (see `prestage`).
     /// Fire-and-forget; older daemons reject the unknown variant and the
@@ -104,6 +109,34 @@ pub enum Request {
     /// daemons reject the unknown variant and nothing is copied.
     SeedTarget(SeedTargetRequest),
     Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RefreshRemoteRequest {
+    /// The entry's cache key in the daemon's own store.
+    pub key: String,
+    pub crate_name: String,
+}
+
+/// The daemon's refreshes of what local hits use (`Request::RefreshRemote`),
+/// since it started. An older daemon reports zeros.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshStats {
+    /// Hints queued and not checked yet.
+    #[serde(default)]
+    pub pending: u64,
+    /// Entries whose pack the daemon looked up on the remote.
+    #[serde(default)]
+    pub checked: u64,
+    /// Packs found older than the refresh age and renewed in place.
+    #[serde(default)]
+    pub renewed: u64,
+    /// Entries the remote had lost (or never had), uploaded again.
+    #[serde(default)]
+    pub uploaded: u64,
+    /// Hints dropped: the queue was full, or the remote was degraded.
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,6 +266,9 @@ pub struct StatsResponse {
     /// daemon reports 0.
     #[serde(default)]
     pub publishes_pending: u64,
+    /// Refreshes of what local hits use (`Request::RefreshRemote`).
+    #[serde(default)]
+    pub refresh: RefreshStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

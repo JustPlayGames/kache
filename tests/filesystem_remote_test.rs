@@ -79,6 +79,22 @@ impl Client {
         client
     }
 
+    /// A writer that keeps what its local hits use on the remote once the
+    /// store has not seen it there for `secs` (`remote_refresh_age_secs`).
+    fn with_refresh_age(shared_folder: &Path, secs: u64) -> Self {
+        let client = Self::new(shared_folder);
+        let config = std::fs::read_to_string(&client.config_path).unwrap();
+        std::fs::write(
+            &client.config_path,
+            config.replace(
+                "[cache]\n",
+                &format!("[cache]\nremote_refresh_age_secs = {secs}\n"),
+            ),
+        )
+        .unwrap();
+        client
+    }
+
     fn with_runtime(shared_folder: &Path, cache_dir: PathBuf, runtime: TempDir) -> Self {
         let runtime_dir = runtime.path().to_path_buf();
         let config_path = if runtime_dir == cache_dir {
@@ -1489,6 +1505,74 @@ fn a_vanished_remote_pack_falls_back_to_recompile() {
         std::fs::read(out_a.path().join("libfsremote.rlib")).unwrap(),
         std::fs::read(out_b.path().join("libfsremote.rlib")).unwrap(),
         "the recompiled artifact must match the original build byte-for-byte"
+    );
+}
+
+/// A remote that deletes objects a set time after their upload (an S3
+/// lifecycle rule) loses every entry no machine compiles again: a writer
+/// uploads only what it misses. Its local hits keep what they use there
+/// instead: an aged pack is renewed in place with its own bytes, and a pack
+/// the remote lost is uploaded again.
+#[test]
+fn local_hits_keep_their_entries_on_an_expiring_remote() {
+    build_kache();
+    let shared = TempDir::new().unwrap();
+    let sources = TempDir::new().unwrap();
+    let src = sources.path().join("lib.rs");
+    std::fs::write(&src, "pub fn kept() -> u32 { 21 }\n").unwrap();
+    let client = Client::with_refresh_age(shared.path(), 1);
+    client.start_daemon();
+    let compile = || client.compile(&src, TempDir::new().unwrap().path());
+    // The store records when it last saw each entry on the remote; a hit
+    // asks again only once that is a refresh age (here 1 s) old.
+    let refresh_age_passes = || std::thread::sleep(Duration::from_millis(1_100));
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} within 45s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    compile();
+    let packs = shared.path().join("artifacts/v3/packs/fsremote");
+    wait_until("the miss uploaded", &|| {
+        std::fs::read_dir(&packs).is_ok_and(|mut dir| dir.next().is_some())
+    });
+    let pack = std::fs::read_dir(&packs).unwrap().next().unwrap().unwrap().path();
+    let file_name = pack.file_name().unwrap().to_string_lossy().into_owned();
+    let cache_key = file_name.strip_suffix(".tar.zst").unwrap().to_string();
+    wait_for_remote_entry(shared.path(), "fsremote", &cache_key);
+    let bytes = std::fs::read(&pack).unwrap();
+
+    let aged = std::time::SystemTime::now() - Duration::from_secs(7_200);
+    filetime::set_file_mtime(&pack, filetime::FileTime::from_system_time(aged)).unwrap();
+    refresh_age_passes();
+    compile();
+    let renewed_since = aged + Duration::from_secs(3_600);
+    wait_until("the hit renewed the aged pack", &|| {
+        std::fs::metadata(&pack)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified > renewed_since)
+    });
+    assert_eq!(std::fs::read(&pack).unwrap(), bytes, "renewed with its own bytes");
+
+    for kind in ["packs", "manifests"] {
+        let dir = shared.path().join("artifacts/v3").join(kind).join("fsremote");
+        for object in std::fs::read_dir(dir).unwrap() {
+            std::fs::remove_file(object.unwrap().path()).unwrap();
+        }
+    }
+    refresh_age_passes();
+    compile();
+    wait_for_remote_entry(shared.path(), "fsremote", &cache_key);
+
+    let mut results = client.results();
+    results.sort();
+    assert_eq!(
+        results,
+        ["local_hit", "local_hit", "miss"],
+        "the hits, not compiles, kept the entry"
     );
 }
 

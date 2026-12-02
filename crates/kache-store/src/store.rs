@@ -3004,6 +3004,7 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         && crate::cc_memo::has_shadowing_column(db)?
         && crate::cc_memo::has_header_macros_table(db)?
         && has_registry_package_column(db)?
+        && has_remote_put_at_column(db)?
     {
         return Ok(());
     }
@@ -3092,6 +3093,11 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // entry this machine built. Automatic eviction keeps recent imports
     // (kunobi-ninja/kache#1008, see [`IMPORT_PIN`]).
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN imported_at INTEGER");
+    // When the remote's copy of this entry was last uploaded or renewed, in
+    // unix seconds, as this store last saw it; NULL when it never looked.
+    // A local hit asks the daemon to look again once it is older than
+    // `remote_refresh_age_secs` ([`Store::remote_refresh_due`]).
+    let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN remote_put_at INTEGER");
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_entries_crate_name ON entries(crate_name);
          CREATE INDEX IF NOT EXISTS idx_entries_crate_unit ON entries(crate_name, unit_id);",
@@ -3175,10 +3181,12 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // Each ALTER above ignores its error, a busy index's as well as a
     // duplicate column's. Without the column this open stamps the generation
     // before it, so the next open runs the DDL again instead of trusting 17.
-    let generation = if has_registry_package_column(db)? {
-        INDEX_SCHEMA_GENERATION
-    } else {
+    let generation = if !has_registry_package_column(db)? {
+        INDEX_SCHEMA_GENERATION - 2
+    } else if !has_remote_put_at_column(db)? {
         INDEX_SCHEMA_GENERATION - 1
+    } else {
+        INDEX_SCHEMA_GENERATION
     };
     stamp_index_schema_generation(db, generation)
 }
@@ -3190,6 +3198,17 @@ fn has_registry_package_column(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')
                         WHERE name = 'registry_package')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Whether `entries.remote_put_at` (generation 18) exists, checked for the
+/// same reason as [`has_registry_package_column`].
+fn has_remote_put_at_column(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')
+                        WHERE name = 'remote_put_at')",
         [],
         |row| row.get(0),
     )
@@ -3246,11 +3265,13 @@ fn stamp_index_schema_generation(db: &Connection, generation: i64) -> rusqlite::
 /// 16: `cc_header_macros`, checked for the same reason.
 /// 17: `entries.registry_package`, for lockfile-aware eviction order;
 ///    checked for the same reason.
+/// 18: `entries.remote_put_at`, when the remote's copy was last seen
+///    uploaded, for refreshes on a hit; checked for the same reason.
 ///
 /// A release that finds a higher number leaves it (and skips the DDL): the
 /// stamp only ever goes up. Releases before this rule stamp their own number
 /// back, so a newer one runs its DDL once more after such an open.
-const INDEX_SCHEMA_GENERATION: i64 = 17;
+const INDEX_SCHEMA_GENERATION: i64 = 18;
 
 /// Idle hours from which an entry no tracked lockfile lists counts as
 /// outdated for size-pressure eviction (fork rule over kunobi-ninja/kache#2107).
@@ -5200,6 +5221,36 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 kache_format::CACHE_KEY_VERSION
             ])
             .map(drop)
+        })
+    }
+
+    /// Whether a local hit of `cache_key` should have the daemon look at the
+    /// remote's copy again: the store never saw it there, or saw it uploaded
+    /// at least `age_secs` before `now` (unix seconds). A read only; an index
+    /// that cannot answer (busy, or a release's ALTER that did not take) says
+    /// no, so a hit never waits or fails for a refresh.
+    pub fn remote_refresh_due(&self, cache_key: &str, age_secs: u64, now: i64) -> bool {
+        let seen: rusqlite::Result<Option<i64>> = self
+            .db()
+            .prepare_cached("SELECT remote_put_at FROM entries WHERE cache_key = ?1")
+            .and_then(|mut statement| statement.query_row(params![cache_key], |row| row.get(0)));
+        match seen {
+            Ok(None) => true,
+            Ok(Some(put_at)) => now.saturating_sub(put_at) >= age_secs as i64,
+            Err(_) => false,
+        }
+    }
+
+    /// Record when the remote's copy of each entry was uploaded or renewed
+    /// (unix seconds), as the daemon learned it ([`Self::remote_refresh_due`]),
+    /// in short transactions. A key no longer in the index is skipped.
+    pub fn stamp_remote_puts(&self, stamps: &[(String, i64)]) -> Result<(), RowsLeft> {
+        self.refuse_write("stamp remote uploads")
+            .map_err(|error| RowsLeft { written: 0, error })?;
+        self.write_stamps_briefly(stamps, |db, (key, put_at)| {
+            db.prepare_cached("UPDATE entries SET remote_put_at = ?2 WHERE cache_key = ?1")?
+                .execute(params![key, put_at])
+                .map(drop)
         })
     }
 

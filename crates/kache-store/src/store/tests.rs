@@ -903,29 +903,34 @@ fn opening_a_current_index_does_not_need_the_write_lock() {
     open_index_db(&path).unwrap();
 }
 
-/// An index stamped 17 by a release whose ALTER did not take (a busy index
-/// fails it as quietly as a duplicate column), or stamped back to 16 by an
-/// older release, gains `registry_package` at the next open.
+/// An index stamped current by a release whose ALTER did not take (a busy
+/// index fails it as quietly as a duplicate column), or stamped back by an
+/// older release, gains the column at the next open: `registry_package`
+/// (17) and `remote_put_at` (18).
 #[test]
-fn an_index_without_the_registry_package_column_gains_it() {
+fn an_index_without_a_recent_column_gains_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index.db");
-    for stamped in [INDEX_SCHEMA_GENERATION, 16] {
-        let db = open_index_db(&path).unwrap();
-        db.execute_batch("ALTER TABLE entries DROP COLUMN registry_package")
-            .unwrap();
-        db.pragma_update(None, "user_version", stamped).unwrap();
-        drop(db);
+    type HasColumn = fn(&Connection) -> rusqlite::Result<bool>;
+    let columns: [(&str, HasColumn, i64); 2] = [
+        ("registry_package", has_registry_package_column, 16),
+        ("remote_put_at", has_remote_put_at_column, 17),
+    ];
+    for (column, has_column, older) in columns {
+        for stamped in [INDEX_SCHEMA_GENERATION, older] {
+            let db = open_index_db(&path).unwrap();
+            db.execute_batch(&format!("ALTER TABLE entries DROP COLUMN {column}"))
+                .unwrap();
+            db.pragma_update(None, "user_version", stamped).unwrap();
+            drop(db);
 
-        let db = open_index_db(&path).unwrap();
-        assert!(
-            has_registry_package_column(&db).unwrap(),
-            "stamped {stamped}"
-        );
-        let generation: i64 = db
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+            let db = open_index_db(&path).unwrap();
+            assert!(has_column(&db).unwrap(), "{column}, stamped {stamped}");
+            let generation: i64 = db
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+        }
     }
 }
 

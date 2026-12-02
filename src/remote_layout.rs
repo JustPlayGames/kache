@@ -157,6 +157,51 @@ impl<'a> RemoteLayout<'a> {
         self.backend.head(&object_key).await
     }
 
+    /// [`Self::exists_entry`] with what the store says of the pack: when it
+    /// was written, which is when an expiry by age counts from.
+    pub async fn stat_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+    ) -> Result<Option<crate::remote_backend::ObjectStat>> {
+        anyhow::ensure!(
+            !kache_format::is_checkout_key(cache_key),
+            "checkout-bound entry is local"
+        );
+        let object_key = v3_pack_key(&self.remote.prefix, cache_key, crate_name);
+        self.backend.stat(&object_key).await
+    }
+
+    /// Renew the entry's pack in place ([`RemoteBackend::renew`]): same bytes,
+    /// a new upload time, so an expiry by age starts again. `size` is the
+    /// pack's, from [`Self::stat_entry`]. With `manifest`, its manifest too
+    /// (a missing one is left missing: a manifest is written only with the
+    /// pack it describes). Only the pack's outcome is reported: it is what a
+    /// restore reads.
+    pub async fn renew_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+        size: u64,
+        manifest: bool,
+    ) -> Result<crate::remote_backend::Renewal> {
+        anyhow::ensure!(
+            !kache_format::is_checkout_key(cache_key),
+            "checkout-bound entry is local"
+        );
+        let pack_key = v3_pack_key(&self.remote.prefix, cache_key, crate_name);
+        let renewal = self.backend.renew(&pack_key, size).await?;
+        if manifest && renewal == crate::remote_backend::Renewal::Renewed {
+            let manifest_key = v3_manifest_key(&self.remote.prefix, cache_key, crate_name);
+            if let Some(stat) = self.backend.stat(&manifest_key).await? {
+                self.backend
+                    .renew(&manifest_key, stat.size.unwrap_or(0))
+                    .await?;
+            }
+        }
+        Ok(renewal)
+    }
+
     /// Deadline-aware restore used by every daemon download path. The same
     /// monotonic instant covers GET and synchronous decompression/extraction.
     pub async fn download_entry_until(

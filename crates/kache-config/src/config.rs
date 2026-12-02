@@ -21,6 +21,8 @@ pub const DEFAULT_S3_POOL_IDLE_SECS: u64 = 300;
 /// attribution that #618 is about. 0 disables a dimension.
 pub const DEFAULT_PREFETCH_ENABLED: bool = true;
 pub const DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS: u64 = 60;
+/// See [`Config::remote_refresh_per_hour`]: one check every three seconds.
+pub const DEFAULT_REMOTE_REFRESH_PER_HOUR: u32 = 1200;
 /// The pull request prefix to use, from a configured value: `None` when it is
 /// blank. It must differ from `base` and neither may contain the other, so
 /// that nothing a pull request writes is ever under the base prefix.
@@ -527,6 +529,24 @@ pub struct Config {
     /// Set via `KACHE_REMOTE_UPLOAD_PROGRAMS` or
     /// `[cache] remote_upload_programs`.
     pub remote_upload_programs: bool,
+    /// Keep what a writer's local hits use alive on the remote (default 0:
+    /// off). A remote whose objects expire a set time after their upload (an
+    /// S3 lifecycle rule) loses an entry no machine compiles again, and a
+    /// local hit never uploaded. On, a local hit of an entry this writer
+    /// would upload asks the daemon, at most once per this many seconds,
+    /// whether the remote still holds it: a missing entry is uploaded, and
+    /// one older than this is renewed in place (a copy onto itself where the
+    /// S3 store accepts one, as R2 does: its upload time moves, its bytes
+    /// stay). A third of the
+    /// remote's expiry keeps an entry used every other day. Set via
+    /// `KACHE_REMOTE_REFRESH_AGE_SECS` or `[cache] remote_refresh_age_secs`.
+    pub remote_refresh_age_secs: u64,
+    /// The most refresh checks the daemon makes in an hour (default 1200):
+    /// what a hit asks beyond that waits in a bounded queue, so the first
+    /// build on a store full of entries the remote never saw spreads its
+    /// uploads over hours instead of flooding the remote. Set via
+    /// `KACHE_REMOTE_REFRESH_PER_HOUR` or `[cache] remote_refresh_per_hour`.
+    pub remote_refresh_per_hour: u32,
     /// Another local store this process only reads, after its own: the
     /// directory that holds that store's `index.db`. For a CI container given
     /// the host's store through a read-only mount. A hit there is restored by
@@ -1235,6 +1255,10 @@ pub struct CacheFileConfig {
     pub cache_executables: Option<bool>,
     /// See [`Config::remote_upload_programs`].
     pub remote_upload_programs: Option<bool>,
+    /// See [`Config::remote_refresh_age_secs`].
+    pub remote_refresh_age_secs: Option<u64>,
+    /// See [`Config::remote_refresh_per_hour`].
+    pub remote_refresh_per_hour: Option<u32>,
     pub cache_cc_links: Option<bool>,
     pub trust_codegen_backends: Option<bool>,
     pub target_liveness: Option<bool>,
@@ -1621,6 +1645,8 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_RESTORE_MAX_SIZE",
     "KACHE_CACHE_EXECUTABLES",
     "KACHE_REMOTE_UPLOAD_PROGRAMS",
+    "KACHE_REMOTE_REFRESH_AGE_SECS",
+    "KACHE_REMOTE_REFRESH_PER_HOUR",
     "KACHE_CACHE_CC_LINKS",
     "KACHE_TRUST_CODEGEN_BACKENDS",
     "KACHE_TARGET_LIVENESS",
@@ -1728,6 +1754,14 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_RESTORE_MAX_SIZE", "cache.restore_max_size"),
     ("KACHE_CACHE_EXECUTABLES", "cache.cache_executables"),
     ("KACHE_REMOTE_UPLOAD_PROGRAMS", "cache.remote_upload_programs"),
+    (
+        "KACHE_REMOTE_REFRESH_AGE_SECS",
+        "cache.remote_refresh_age_secs",
+    ),
+    (
+        "KACHE_REMOTE_REFRESH_PER_HOUR",
+        "cache.remote_refresh_per_hour",
+    ),
     ("KACHE_CACHE_CC_LINKS", "cache.cache_cc_links"),
     (
         "KACHE_TRUST_CODEGEN_BACKENDS",
@@ -2142,6 +2176,32 @@ impl Config {
                         .and_then(|c| c.remote_upload_programs)
                         .unwrap_or(true)
                 });
+
+        let remote_refresh_age_secs =
+            env_or_ignored_for(invocation, "KACHE_REMOTE_REFRESH_AGE_SECS", ignore_env)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.remote_refresh_age_secs)
+                })
+                .unwrap_or(0);
+
+        let remote_refresh_per_hour =
+            env_or_ignored_for(invocation, "KACHE_REMOTE_REFRESH_PER_HOUR", ignore_env)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.remote_refresh_per_hour)
+                })
+                .unwrap_or(DEFAULT_REMOTE_REFRESH_PER_HOUR);
 
         let cache_cc_links = env_or_ignored_for(invocation, "KACHE_CACHE_CC_LINKS", ignore_env)
             .map(|v| env_flag_one_or_true(&v))
@@ -3022,6 +3082,8 @@ impl Config {
             test_lease,
             cache_executables,
             remote_upload_programs,
+            remote_refresh_age_secs,
+            remote_refresh_per_hour,
             cache_cc_links,
             trust_codegen_backends,
             target_liveness,

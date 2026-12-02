@@ -1251,6 +1251,7 @@ fn compile_started_wire_tags_and_stats_default() {
             auto_recover_targets: None,
         }),
         publishes_pending: 0,
+        refresh: Default::default(),
     })
     .unwrap();
     {
@@ -1916,6 +1917,8 @@ pub(super) fn test_config(dir: &Path) -> Config {
         disabled: false,
         cache_executables: false,
         remote_upload_programs: true,
+        remote_refresh_age_secs: 0,
+        remote_refresh_per_hour: 1200,
         native_runtime_warmup: true,
         cache_cc_links: false,
         trust_codegen_backends: false,
@@ -5543,6 +5546,7 @@ fn test_stats_response_serde() {
         in_flight: Vec::new(),
         effective_config: None,
         publishes_pending: 0,
+        refresh: Default::default(),
     };
     let resp = Response::ok_stats(stats.clone());
     let json = serde_json::to_string(&resp).unwrap();
@@ -5633,6 +5637,7 @@ fn test_stats_response_with_entries() {
         in_flight: Vec::new(),
         effective_config: None,
         publishes_pending: 0,
+        refresh: Default::default(),
     };
     let resp = Response::ok_stats(stats);
     let json = serde_json::to_string(&resp).unwrap();

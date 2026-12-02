@@ -38,6 +38,8 @@ pub(crate) struct OtelSnapshot {
     pub store_size: Option<u64>,
     pub store_entries: Option<u64>,
     pub pending_uploads: Option<u64>,
+    /// The daemon's refreshes of what local hits use.
+    pub refresh: kache_protocol::RefreshStats,
     pub active_downloads: Option<u64>,
     pub s3_concurrency_total: u64,
     pub s3_concurrency_used: u64,
@@ -200,6 +202,11 @@ fn metrics_for(snap: &OtelSnapshot, now: &str) -> Vec<Value> {
             vec![as_int(pending, now, &[])],
         ));
     }
+    metrics.push(gauge(
+        "kache.cache.refresh.pending",
+        "{entry}",
+        vec![as_int(snap.refresh.pending, now, &[])],
+    ));
     if let Some(active) = snap.active_downloads {
         metrics.push(gauge(
             "kache.cache.downloads.active",
@@ -257,6 +264,16 @@ fn metrics_for(snap: &OtelSnapshot, now: &str) -> Vec<Value> {
             as_sum_int(snap.uploads_failed, now, &result_attr("failed")),
             as_sum_int(snap.uploads_skipped, now, &result_attr("skipped")),
             as_sum_int(snap.uploads_suppressed, now, &result_attr("suppressed")),
+        ],
+    ));
+    metrics.push(cum_sum(
+        "kache.cache.refreshes",
+        "{entry}",
+        vec![
+            as_sum_int(snap.refresh.checked, now, &result_attr("checked")),
+            as_sum_int(snap.refresh.renewed, now, &result_attr("renewed")),
+            as_sum_int(snap.refresh.uploaded, now, &result_attr("uploaded")),
+            as_sum_int(snap.refresh.dropped, now, &result_attr("dropped")),
         ],
     ));
     metrics.push(cum_sum(
@@ -631,6 +648,7 @@ mod tests {
             store_size: Some(1234),
             store_entries: Some(9),
             pending_uploads: Some(2),
+            refresh: Default::default(),
             active_downloads: Some(1),
             s3_concurrency_total: 16,
             s3_concurrency_used: 3,

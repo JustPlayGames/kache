@@ -167,6 +167,8 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         disabled: false,
         cache_executables: false,
         remote_upload_programs: true,
+        remote_refresh_age_secs: 0,
+        remote_refresh_per_hour: 1200,
         cache_cc_links: false,
         trust_codegen_backends: false,
         target_liveness: false,

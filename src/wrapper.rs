@@ -1887,6 +1887,7 @@ pub(crate) fn run_nvcc_for(
                 readonly_store: hit_store.is_read_only(),
             }
             .report(config, &meta);
+            remote::refresh_remote_on_hit(config, hit_store, &cache_key, &crate_name, true);
             return Ok(0);
         }
     }
@@ -2816,6 +2817,13 @@ fn run_cc_with_store(
 
                 let _trace = crate::phase_trace::phase("memo_commit");
                 compiler.commit_preprocess_memo(&file_hasher);
+                remote::refresh_remote_on_hit(
+                    config,
+                    hit_store,
+                    &cache_key,
+                    crate_name,
+                    cc_publishes_to_remote(parsed),
+                );
 
                 return Ok(0);
             }
@@ -5288,6 +5296,13 @@ fn run_parsed_rustc(
                             adaptive_unit.as_ref(),
                             adaptive_key_fields.as_ref(),
                             &cache_key,
+                        );
+                        remote::refresh_remote_on_hit(
+                            config,
+                            hit_store,
+                            &cache_key,
+                            crate_name,
+                            rustc_publishes_to_remote(config, args),
                         );
                         return Ok(0);
                     }

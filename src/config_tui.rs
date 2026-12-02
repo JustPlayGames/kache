@@ -2229,6 +2229,8 @@ mod tests {
                 }),
                 cache_executables: Some(true),
                 remote_upload_programs: None,
+                remote_refresh_age_secs: None,
+                remote_refresh_per_hour: None,
                 cache_cc_links: None,
                 trust_codegen_backends: None,
                 clean_incremental: Some(false),

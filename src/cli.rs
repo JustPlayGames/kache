@@ -42,6 +42,9 @@ pub(crate) struct StatsSnapshot {
     pub daemon_version: String,
     pub daemon_build_epoch: u64,
     pub pending_uploads: usize,
+    /// Refreshes of what local hits use (`cache.remote_refresh_age_secs`);
+    /// zeroed when the daemon is unreachable.
+    pub refresh: kache_protocol::RefreshStats,
     pub active_downloads: usize,
     pub s3_concurrency_total: usize,
     pub s3_concurrency_used: usize,
@@ -110,6 +113,7 @@ impl Default for StatsSnapshot {
             daemon_version: String::new(),
             daemon_build_epoch: 0,
             pending_uploads: 0,
+            refresh: Default::default(),
             active_downloads: 0,
             s3_concurrency_total: 0,
             s3_concurrency_used: 0,
@@ -189,6 +193,7 @@ pub(crate) fn fetch_stats_snapshot(
             daemon_version: resp.version,
             daemon_build_epoch: resp.build_epoch,
             pending_uploads: resp.pending_uploads,
+            refresh: resp.refresh,
             active_downloads: resp.active_downloads,
             s3_concurrency_total: resp.s3_concurrency_total,
             s3_concurrency_used: resp.s3_concurrency_used,
@@ -262,6 +267,7 @@ pub(crate) fn fetch_stats_snapshot(
             daemon_version: resp.version,
             daemon_build_epoch: resp.build_epoch,
             pending_uploads: resp.pending_uploads,
+            refresh: resp.refresh,
             active_downloads: resp.active_downloads,
             s3_concurrency_total: resp.s3_concurrency_total,
             s3_concurrency_used: resp.s3_concurrency_used,
@@ -346,6 +352,7 @@ pub(crate) fn snapshot_from_direct_reads(
         daemon_version: String::new(),
         daemon_build_epoch: 0,
         pending_uploads: 0,
+        refresh: Default::default(),
         active_downloads: 0,
         s3_concurrency_total: 0,
         s3_concurrency_used: 0,
@@ -672,6 +679,7 @@ pub fn telemetry_write(
             daemon_version: resp.version,
             daemon_build_epoch: resp.build_epoch,
             pending_uploads: resp.pending_uploads,
+            refresh: resp.refresh,
             active_downloads: resp.active_downloads,
             s3_concurrency_total: resp.s3_concurrency_total,
             s3_concurrency_used: resp.s3_concurrency_used,
@@ -724,6 +732,7 @@ fn otel_snapshot_from_stats(config: &Config, snap: &StatsSnapshot) -> crate::ote
         store_size: Some(snap.total_size),
         store_entries: Some(snap.entry_count as u64),
         pending_uploads: Some(snap.pending_uploads as u64),
+        refresh: snap.refresh,
         active_downloads: Some(snap.active_downloads as u64),
         s3_concurrency_total: snap.s3_concurrency_total as u64,
         s3_concurrency_used: snap.s3_concurrency_used as u64,
@@ -1561,6 +1570,23 @@ fn service_rows(snap: &StatsSnapshot, config: &Config) -> Vec<StatsRow> {
             "Uploads",
             "off".to_string(),
             "the daemon is read-only and skips remote writes".to_string(),
+        ));
+    }
+
+    // Refreshes of what local hits use (`cache.remote_refresh_age_secs`),
+    // once the daemon has checked one.
+    let refresh = snap.refresh;
+    if snap.daemon_connected && (refresh.checked > 0 || refresh.pending > 0) {
+        rows.push((
+            "Refresh",
+            format!("{} checked", term::count(refresh.checked)),
+            format!(
+                "{} renewed, {} uploaded again, {} waiting, {} dropped",
+                term::count(refresh.renewed),
+                term::count(refresh.uploaded),
+                term::count(refresh.pending),
+                term::count(refresh.dropped),
+            ),
         ));
     }
 

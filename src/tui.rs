@@ -2761,6 +2761,17 @@ fn draw_transfer_activity(frame: &mut Frame, state: &AppState, area: Rect) {
                 Style::default().fg(Color::DarkGray),
             ),
             Span::raw(format!("    total: {}", ByteSize(snap.bytes_uploaded))),
+            Span::styled(
+                if snap.refresh.checked > 0 {
+                    format!(
+                        "    kept: {} renewed, {} uploaded again",
+                        snap.refresh.renewed, snap.refresh.uploaded
+                    )
+                } else {
+                    String::new()
+                },
+                Style::default().fg(Color::DarkGray),
+            ),
         ]),
         Line::from(vec![
             Span::styled("  Downloads: ", Style::default().fg(Color::Cyan)),

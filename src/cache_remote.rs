@@ -21,6 +21,23 @@ use crate::remote_layout::{DownloadObserver, ListObserver, RemoteLayout, RemoteU
 pub trait CacheRemote: Send + Sync {
     async fn exists_entry(&self, cache_key: &str, crate_name: &str) -> Result<bool>;
 
+    /// The entry's pack as the store describes it, `None` when absent
+    /// ([`RemoteLayout::stat_entry`]).
+    async fn stat_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+    ) -> Result<Option<crate::remote_backend::ObjectStat>>;
+
+    /// Renew the entry's pack in place ([`RemoteLayout::renew_entry`]).
+    async fn renew_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+        size: u64,
+        manifest: bool,
+    ) -> Result<crate::remote_backend::Renewal>;
+
     async fn download_entry(
         &self,
         cache_key: &str,
@@ -138,6 +155,26 @@ impl V3Remote {
 impl CacheRemote for V3Remote {
     async fn exists_entry(&self, cache_key: &str, crate_name: &str) -> Result<bool> {
         self.layout().exists_entry(cache_key, crate_name).await
+    }
+
+    async fn stat_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+    ) -> Result<Option<crate::remote_backend::ObjectStat>> {
+        self.layout().stat_entry(cache_key, crate_name).await
+    }
+
+    async fn renew_entry(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+        size: u64,
+        manifest: bool,
+    ) -> Result<crate::remote_backend::Renewal> {
+        self.layout()
+            .renew_entry(cache_key, crate_name, size, manifest)
+            .await
     }
 
     async fn download_entry(
