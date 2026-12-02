@@ -36,7 +36,7 @@ pub(crate) mod private_outputs;
 pub(crate) mod reused_metadata;
 mod worktree_seed;
 pub(crate) use cleanup::{IDLE_SWEEP_INTERVAL, preview_stale, prune_idle, prune_stale};
-pub(crate) use worktree_seed::compiler_supports_automatic_seed;
+pub(crate) use worktree_seed::{compiler_supports_automatic_seed, seeds_its_compiler};
 pub(crate) use worktree_seed::{kept_donors, mark_keep_all, register_kept_donor};
 
 /// Sibling of Cargo's `<profile>/incremental` that holds every managed unit.

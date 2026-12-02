@@ -15924,6 +15924,44 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
     }
 }
 
+/// `clippy-driver --version --verbose` names Clippy's own version, not
+/// rustc's: a Clippy unit seeds by the rustc under the driver, and another
+/// workspace wrapper still does not seed.
+#[cfg(unix)]
+#[test]
+fn a_clippy_unit_seeds_by_the_rustc_under_the_driver() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let _cache = crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let driver = bin.join("clippy-driver");
+    kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nprintf 'clippy 0.1.99 (test)\\n'\n");
+    let rustc = bin.join("rustc");
+    kache_fs::testutil::write_executable(&rustc, "#!/bin/sh\nprintf 'rustc 1.99.0 (test)\\n'\n");
+    let other = bin.join("other-wrapper");
+    kache_fs::testutil::write_executable(&other, "#!/bin/sh\nprintf 'rustc 1.99.0 (test)\\n'\n");
+    let unit = |outer: &Path| {
+        RustcArgs::parse(&[
+            outer.display().to_string(),
+            rustc.display().to_string(),
+            "--crate-name".into(),
+            "sample".into(),
+            "src/lib.rs".into(),
+        ])
+        .unwrap()
+    };
+    let mut config = test_config(root.join("cache"));
+    config.seed_incremental = true;
+    let clippy = unit(&driver);
+    assert_eq!(clippy.inner_rustc.as_deref(), Some(rustc.as_path()));
+    assert!(super::automatic_seeding_enabled(&config, &clippy));
+    assert!(!super::automatic_seeding_enabled(&config, &unit(&other)));
+    config.seed_incremental = false;
+    assert!(!super::automatic_seeding_enabled(&config, &clippy));
+}
+
 #[test]
 fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
     let rustc = |extra: &[&str]| {

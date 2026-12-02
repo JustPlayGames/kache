@@ -72,7 +72,7 @@ impl Lease {
         // finds the state already there, and so does a skipped one.
         self.worktree_bootstrap = false;
         let isolated = self.compiler_args(args);
-        if !enabled || args.inner_rustc.is_some() || path_exists(&self.bootstrap_env_marker()) {
+        if !enabled || !seeds_its_compiler(args) || path_exists(&self.bootstrap_env_marker()) {
             return isolated;
         }
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
@@ -99,9 +99,11 @@ impl Lease {
             return isolated;
         }
         let current_bootstrap = args.invocation_env().var_os("RUSTC_BOOTSTRAP");
+        // Clippy's driver takes rustc's options as rustc does: ask rustc.
+        let compiler = args.inner_rustc.as_deref().unwrap_or(&args.rustc);
         let probe = |bootstrap, restrict| {
             crate::cache_key::rustc_accepts_cwd_remap_for(
-                &args.rustc,
+                compiler,
                 crate_name,
                 prefix,
                 bootstrap,
@@ -211,6 +213,33 @@ impl Lease {
             && remove_path_safely(&self.unit.rustc_dir)
             && ensure_real_directory(&self.unit.rustc_dir)
     }
+}
+
+/// Whether a unit's compiler takes part in worktree seeding: rustc itself,
+/// or Clippy's driver over it (`cargo clippy` runs `clippy-driver rustc …`).
+/// A Clippy unit's graph serves only Clippy units of the same driver and lint
+/// arguments ([`portable_key`]); another workspace wrapper's never serves.
+/// `KACHE_SEED_CLIPPY=0` leaves Clippy's units out.
+pub(crate) fn seeds_its_compiler(args: &RustcArgs) -> bool {
+    match &args.inner_rustc {
+        None => true,
+        Some(_) => {
+            is_clippy_driver(&args.rustc)
+                && !args
+                    .invocation_env()
+                    .var("KACHE_SEED_CLIPPY")
+                    .is_ok_and(|value| {
+                        ["0", "off", "false", "no"]
+                            .contains(&value.trim().to_ascii_lowercase().as_str())
+                    })
+        }
+    }
+}
+
+fn is_clippy_driver(program: &Path) -> bool {
+    program
+        .file_stem()
+        .is_some_and(|stem| stem == "clippy-driver")
 }
 
 pub(crate) fn compiler_supports_automatic_seed(version: &str) -> bool {
@@ -643,6 +672,20 @@ fn portable_key(
     }
     fold(&mut hasher, args.rustc.as_os_str().as_encoded_bytes());
     fold_compiler_stamp(&mut hasher, &args.rustc);
+    // Clippy's driver over rustc: the lint arguments `cargo clippy` passes
+    // through the environment reach rustc's options, which a graph records.
+    if let Some(inner) = &args.inner_rustc {
+        fold(&mut hasher, b"inner");
+        fold(&mut hasher, inner.as_os_str().as_encoded_bytes());
+        fold_compiler_stamp(&mut hasher, inner);
+        match args.invocation_env().var_os("CLIPPY_ARGS") {
+            Some(value) => {
+                fold(&mut hasher, b"clippy-args");
+                fold(&mut hasher, value.as_encoded_bytes());
+            }
+            None => fold(&mut hasher, b"no-clippy-args"),
+        }
+    }
     for arg in diagnostics_neutral(&strip_incremental_refs(normalized)) {
         fold(&mut hasher, target_neutral(&arg, target).as_bytes());
     }
@@ -1444,6 +1487,46 @@ mod tests {
             key,
             portable_key(&args_b, &b, b"guard", None, "compiler-v1", None)
         );
+        // Clippy's driver over rustc: its graphs serve Clippy units of the
+        // same lint arguments alone, and it seeds unless told not to.
+        let clippy = |vars: &[(&str, &str)]| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                vars.iter().map(|(key, value)| (*key, *value)),
+                Some(temp.path().join("one")),
+                None,
+                temp.path().to_path_buf(),
+            );
+            let mut argv = vec![
+                "/toolchain/bin/clippy-driver".to_string(),
+                "/toolchain/bin/rustc".to_string(),
+            ];
+            argv.extend(args_a.raw_args().iter().cloned());
+            RustcArgs::parse_for(&argv, &env).unwrap()
+        };
+        let lints = clippy(&[("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__")]);
+        assert_eq!(lints.inner_rustc.as_deref(), Some(Path::new("/toolchain/bin/rustc")));
+        assert!(seeds_its_compiler(&args_a) && seeds_its_compiler(&lints));
+        assert!(!seeds_its_compiler(&clippy(&[("KACHE_SEED_CLIPPY", "0")])));
+        let clippy_key = portable_key(&lints, &a, b"guard", None, "compiler-v1", None);
+        assert_ne!(key, clippy_key);
+        assert_eq!(
+            clippy_key,
+            portable_key(
+                &clippy(&[("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__")]),
+                &a,
+                b"guard",
+                None,
+                "compiler-v1",
+                None
+            )
+        );
+        assert_ne!(
+            clippy_key,
+            portable_key(&clippy(&[]), &a, b"guard", None, "compiler-v1", None)
+        );
+        let mut other_wrapper = lints.clone();
+        other_wrapper.rustc = "/toolchain/bin/some-wrapper".into();
+        assert!(!seeds_its_compiler(&other_wrapper));
         let mut flags = a.clone();
         flags.push("-Copt-level=2".into());
         assert_ne!(

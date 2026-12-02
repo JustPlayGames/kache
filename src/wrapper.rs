@@ -10333,10 +10333,13 @@ pub(crate) fn register_seeded_target(
 
 fn automatic_seeding_enabled(config: &Config, args: &RustcArgs) -> bool {
     config.seed_incremental
-        && args.inner_rustc.is_none()
-        && crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).is_some_and(
-            |version| crate::incremental_policy::compiler_supports_automatic_seed(&version),
+        && crate::incremental_policy::seeds_its_compiler(args)
+        // Clippy's driver reports its own version: ask the rustc under it.
+        && crate::cache_key::rustc_version_text_for(
+            args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+            args.invocation_env(),
         )
+        .is_some_and(|version| crate::incremental_policy::compiler_supports_automatic_seed(&version))
 }
 
 fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> {
