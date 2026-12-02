@@ -4877,6 +4877,19 @@ impl Daemon {
             )
             .await;
         match upload_result {
+            Ok(ul) if !ul.created => {
+                // Another writer's pack landed between the HEAD and the PUT:
+                // nothing of this one's was written.
+                put_breaker.success();
+                self.note_key_present(&job.key, &job.crate_name).await;
+                if let Err(error) = remove_upload_job(&self.config, &job.key) {
+                    tracing::warn!("failed to retire completed upload intent: {error:#}");
+                }
+                self.transfer_counters
+                    .uploads_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                Response::ok()
+            }
             Ok(ul) => {
                 put_breaker.success();
                 let elapsed_ms = start.elapsed().as_millis() as u64;

@@ -53,6 +53,9 @@ pub struct RemoteLayout<'a> {
 
 pub struct RemoteUploadResult {
     pub format: &'static str,
+    /// Whether this upload created the pack. `false`: another writer's was
+    /// there already, and nothing of this one's was written.
+    pub created: bool,
     pub transfer: UploadResult,
 }
 
@@ -315,11 +318,26 @@ impl<'a> RemoteLayout<'a> {
             meta.files.iter().map(|f| f.size).sum::<u64>() + meta_content.len() as u64;
 
         let pack_key = v3_pack_key(&self.remote.prefix, cache_key, crate_name);
-        let mut network_ms = self
+        let (created, mut network_ms) = self
             .put_immutable(&pack_key, packed, None)
             .await
             .context("uploading v3 pack")?;
         deadline_io_check(deadline, "pack PUT")?;
+        if !created {
+            // Another writer's pack is there, and its own manifest with it:
+            // this writer's would describe other bytes (each writer's
+            // meta.json differs, if only in its compile time).
+            return Ok(RemoteUploadResult {
+                format: "v3",
+                created: false,
+                transfer: UploadResult {
+                    compressed_bytes: pack_bytes,
+                    compression_ms,
+                    head_checks_ms: 0,
+                    network_ms,
+                },
+            });
+        }
 
         let manifest = V3Manifest {
             version: V3_MANIFEST_VERSION,
@@ -334,18 +352,20 @@ impl<'a> RemoteLayout<'a> {
         let manifest_len = manifest_body.len() as u64;
         let manifest_key = v3_manifest_key(&self.remote.prefix, cache_key, crate_name);
 
-        network_ms += self
-            .put_immutable(
-                &manifest_key,
-                manifest_body.into(),
-                Some("application/json"),
-            )
+        // Plainly: the pack is this writer's, so a manifest left from a pack
+        // that expired before it describes other bytes and is replaced.
+        let _permit = self.upload_permit().await?;
+        let manifest_started = Instant::now();
+        self.backend
+            .put(&manifest_key, manifest_body.into(), Some("application/json"))
             .await
             .context("uploading v3 manifest")?;
+        network_ms += manifest_started.elapsed().as_millis() as u64;
         deadline_io_check(deadline, "manifest PUT")?;
 
         Ok(RemoteUploadResult {
             format: "v3",
+            created: true,
             transfer: UploadResult {
                 compressed_bytes: pack_bytes + manifest_len,
                 compression_ms,
@@ -355,21 +375,41 @@ impl<'a> RemoteLayout<'a> {
         })
     }
 
-    /// Store an object that is never rewritten: a v3 pack or entry manifest,
-    /// both named by the cache key. Written create-only, so a second uploader
-    /// of the same key, or one that cannot tell an existing entry from a
-    /// missing one, never replaces it. A pack is checked against the metadata
-    /// inside it when restored, so the first upload is as good as any.
-    /// Where the store cannot write create-only, the object is written plainly.
+    /// Store a v3 pack, named by the cache key, that is never rewritten.
+    /// Written create-only, so a second uploader of the same key, or one that
+    /// cannot tell an existing entry from a missing one, never replaces it. A
+    /// pack is checked against the metadata inside it when restored, so the
+    /// first upload is as good as any. Where the store cannot write
+    /// create-only, the object is written plainly. Returns whether this call
+    /// wrote it, and the network time.
     async fn put_immutable(
         &self,
         key: &str,
         body: Bytes,
         content_type: Option<&str>,
-    ) -> Result<u64> {
-        // Memory waiters must not occupy the shared network slots needed by
-        // demand restores. The pack has already acquired its byte reservation.
-        let _permit = match self.upload_semaphore {
+    ) -> Result<(bool, u64)> {
+        let _permit = self.upload_permit().await?;
+        let network_started = Instant::now();
+        let created = match self
+            .backend
+            .put_if_absent(key, body.clone(), content_type)
+            .await?
+        {
+            PutIfAbsentResult::Created => true,
+            PutIfAbsentResult::AlreadyExists => false,
+            PutIfAbsentResult::Unsupported => {
+                self.backend.put(key, body, content_type).await?;
+                true
+            }
+        };
+        Ok((created, network_started.elapsed().as_millis() as u64))
+    }
+
+    /// A slot of the upload network budget, held for one PUT. Memory waiters
+    /// must not occupy the shared network slots needed by demand restores, so
+    /// it is taken once the pack holds its byte reservation.
+    async fn upload_permit(&self) -> Result<Option<tokio::sync::SemaphorePermit<'a>>> {
+        Ok(match self.upload_semaphore {
             Some(semaphore) => Some(
                 semaphore
                     .acquire()
@@ -377,17 +417,7 @@ impl<'a> RemoteLayout<'a> {
                     .context("waiting for upload network permit")?,
             ),
             None => None,
-        };
-        let network_started = Instant::now();
-        match self
-            .backend
-            .put_if_absent(key, body.clone(), content_type)
-            .await?
-        {
-            PutIfAbsentResult::Created | PutIfAbsentResult::AlreadyExists => Ok(()),
-            PutIfAbsentResult::Unsupported => self.backend.put(key, body, content_type).await,
-        }?;
-        Ok(network_started.elapsed().as_millis() as u64)
+        })
     }
 
     pub async fn list_keys(&self) -> Result<HashMap<String, String>> {
@@ -1337,6 +1367,8 @@ pub(crate) mod tests {
             disabled: false,
             cache_executables: false,
             remote_upload_programs: true,
+            remote_refresh_age_secs: 0,
+            remote_refresh_per_hour: 1200,
             cache_cc_links: false,
             trust_codegen_backends: false,
             clean_incremental: true,
@@ -1486,6 +1518,8 @@ pub(crate) mod tests {
             disabled: false,
             cache_executables: false,
             remote_upload_programs: true,
+            remote_refresh_age_secs: 0,
+            remote_refresh_per_hour: 1200,
             cache_cc_links: false,
             trust_codegen_backends: false,
             clean_incremental: true,
@@ -1938,6 +1972,8 @@ pub(crate) mod tests {
             disabled: false,
             cache_executables: false,
             remote_upload_programs: true,
+            remote_refresh_age_secs: 0,
+            remote_refresh_per_hour: 1200,
             cache_cc_links: false,
             trust_codegen_backends: false,
             clean_incremental: true,
@@ -2144,6 +2180,8 @@ pub(crate) mod tests {
             disabled: false,
             cache_executables: false,
             remote_upload_programs: true,
+            remote_refresh_age_secs: 0,
+            remote_refresh_per_hour: 1200,
             cache_cc_links: false,
             trust_codegen_backends: false,
             clean_incremental: true,
@@ -2711,31 +2749,61 @@ pub(crate) mod tests {
         assert_eq!(body(manifest_key).await, b"first manifest");
     }
 
+    /// A manifest describes the pack beside it, never another writer's: each
+    /// writer's pack of a key differs (its meta.json holds its compile time).
+    /// An upload that finds another writer's pack writes no manifest, and one
+    /// that creates the pack replaces a manifest left from an expired one.
     #[tokio::test]
-    async fn a_pack_without_its_manifest_gets_one_from_the_next_upload() {
-        let (_tmp, store, entry_dir) = populated_entry();
-        let remote = test_remote();
-        let backend = memory_backend();
-        let layout = RemoteLayout::new(&backend, &remote);
-        let pack_key = v3_pack_key(&remote.prefix, "key123", "foo");
-        let manifest_key = v3_manifest_key(&remote.prefix, "key123", "foo");
-        backend
-            .put(&pack_key, (b"orphan pack".to_vec()).into(), None)
-            .await
-            .unwrap();
+    async fn an_upload_never_pairs_its_manifest_with_another_writers_pack() {
+        for (case, other_pack, stale_manifest) in [
+            ("another writer's pack, its manifest expired", true, false),
+            ("a manifest whose pack expired", false, true),
+        ] {
+            let (_tmp, store, entry_dir) = populated_entry();
+            let remote = test_remote();
+            let backend = memory_backend();
+            let layout = RemoteLayout::new(&backend, &remote);
+            let pack_key = v3_pack_key(&remote.prefix, "key123", "foo");
+            let manifest_key = v3_manifest_key(&remote.prefix, "key123", "foo");
+            if other_pack {
+                backend
+                    .put(&pack_key, (b"other pack".to_vec()).into(), None)
+                    .await
+                    .unwrap();
+            }
+            if stale_manifest {
+                let stale = V3Manifest {
+                    version: 3,
+                    cache_key: "key123".into(),
+                    crate_name: "foo".into(),
+                    pack_key: pack_key.clone(),
+                    pack_bytes: 1,
+                    original_bytes: 1,
+                    file_count: 9,
+                };
+                backend
+                    .put(&manifest_key, serde_json::to_vec(&stale).unwrap().into(), None)
+                    .await
+                    .unwrap();
+            }
 
-        layout
-            .upload_entry_until("key123", "foo", &entry_dir, &store.blobs_dir(), 3, None)
-            .await
-            .unwrap();
+            let upload = layout
+                .upload_entry_until("key123", "foo", &entry_dir, &store.blobs_dir(), 3, None)
+                .await
+                .unwrap();
 
-        let manifest = backend
-            .get(&manifest_key, None)
-            .await
-            .unwrap()
-            .expect("manifest");
-        let manifest: V3Manifest = serde_json::from_slice(&manifest.body).unwrap();
-        assert_eq!(manifest.pack_key, pack_key);
+            assert_eq!(upload.created, !other_pack, "{case}");
+            // One buffered object at a time: each holds download memory.
+            let pack_bytes = backend.get(&pack_key, None).await.unwrap().unwrap().body.len();
+            match backend.get(&manifest_key, None).await.unwrap() {
+                None => assert!(other_pack, "{case}: the new pack got no manifest"),
+                Some(manifest) => {
+                    let manifest: V3Manifest = serde_json::from_slice(&manifest.body).unwrap();
+                    assert_eq!(manifest.pack_bytes, pack_bytes as u64, "{case}");
+                    assert_eq!(manifest.file_count, 1, "{case}");
+                }
+            }
+        }
     }
 
     /// A transport with only the required methods, so create-only writes
@@ -2971,7 +3039,9 @@ pub(crate) mod tests {
             body: bytes::Bytes,
             _content_type: Option<&str>,
         ) -> anyhow::Result<()> {
-            assert!(self.fallback);
+            // A pack is written plainly only where create-only writes are
+            // unsupported; its manifest always is.
+            assert!(self.fallback || key.ends_with(".json"), "{key}");
             self.retain(key, body).await
         }
         async fn put_if_absent(
