@@ -13854,7 +13854,7 @@ fn get_clippy_version(driver: &Path) -> Result<String> {
     get_clippy_version_for(driver, &InvocationEnv::capture())
 }
 
-fn get_clippy_version_for(driver: &Path, env: &InvocationEnv) -> Result<String> {
+pub(crate) fn get_clippy_version_for(driver: &Path, env: &InvocationEnv) -> Result<String> {
     if let Some(cached) = read_tool_version_cache_for(driver, "clippy-ver", env) {
         return Ok(cached);
     }

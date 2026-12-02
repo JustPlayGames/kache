@@ -1208,6 +1208,57 @@ fn clippy_units_hit_with_their_diagnostics() {
         "the hit replays the lint"
     );
 
+    // Clippy's driver in another toolchain folder, as on another machine.
+    // `cargo clippy` is `cargo check` with the driver as workspace wrapper,
+    // and Cargo hashes the driver's path into each member's unit id.
+    let driver = common::cargo().with_file_name("clippy-driver");
+    let elsewhere = fx.home.join("other-toolchain/bin");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let moved_driver = elsewhere.join("clippy-driver");
+    std::os::unix::fs::symlink(&driver, &moved_driver).unwrap();
+    let moved = |name: &str, clippy_args: &str| {
+        cargo(
+            "check",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &target(&fx, name),
+            &[
+                ("RUSTC_WORKSPACE_WRAPPER", moved_driver.to_str().unwrap()),
+                ("CLIPPY_ARGS", clippy_args),
+            ],
+        )
+    };
+    let mark = event_count(&fx.cache);
+    let mut other_machine = moved("moved", "");
+    let other_err = String::from_utf8_lossy(&run(&mut other_machine).stderr).into_owned();
+    let events = events_since(&fx.cache, mark);
+    for unit in ["leaf", "shout"] {
+        let results = results_for(&events, unit);
+        assert!(
+            !results.is_empty() && results.iter().all(|result| *result == "local_hit"),
+            "{unit}: {results:?}"
+        );
+    }
+    assert_eq!(warning(&other_err), warning(&cold_err), "the lint travels");
+    // Cargo finds every output under its own names: nothing compiles again.
+    let mark = event_count(&fx.cache);
+    let mut again = other_machine;
+    let again = run(&mut again);
+    let events = events_since(&fx.cache, mark);
+    assert!(
+        rustc_units(&events).is_empty() && results_for(&events, "build_script_build").is_empty(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    // A lint still fails the build under `-D warnings`.
+    let denied = moved("denied", "-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__")
+        .output()
+        .unwrap();
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(!denied.status.success(), "{denied_err}");
+    assert!(denied_err.contains("error: unneeded `return`"), "{denied_err}");
+
     // Different lint arguments are a different unit.
     let mark = event_count(&fx.cache);
     let mut allowed = cargo(

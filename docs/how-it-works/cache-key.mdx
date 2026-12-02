@@ -158,6 +158,16 @@ load, found from `CLIPPY_CONF_DIR` or the crate's manifest directory upwards. A 
 diagnostics, so warnings appear exactly as on the first run. Other
 `RUSTC_WORKSPACE_WRAPPER` drivers stay uncached.
 
+Cargo hashes the driver's path into each workspace unit's `-C metadata` and
+`-C extra-filename`, and that path names the toolchain folder, which differs
+between machines. Kache gives such a unit a portable id instead, a hash of
+what it keys without paths and of its dependencies' own portable ids, and
+links the outputs rustc writes under that id to the names Cargo expects;
+`lib<crate>-<cargo id>.kache-unit` beside them holds the id. So Clippy's
+workspace units hit from another machine's store. A library Cargo may
+pipeline (one emitting both `metadata` and `link`) keeps Cargo's id, and
+`KACHE_CLIPPY_UNIT_ID=0` turns this off.
+
 ### Miri
 
 `cargo miri` sends no Rust compile through Kache. cargo-miri sets
