@@ -425,7 +425,36 @@ fn install_unless(executable: &Path, leave: impl FnOnce(&str) -> bool) -> Result
         let _ = std::fs::rename(&real, executable);
         return Err(error);
     }
+    remove_unrecorded_scripts(directory, &real);
     Ok(())
+}
+
+/// Every preserved script in `directory` but `recorded`, with its action
+/// file. The directory has one launch record, which names `recorded` now,
+/// so no launcher runs the others any more: an earlier build's script under
+/// another name (Clippy's portable unit id renames a build script in the
+/// directory Cargo keeps for it). Left behind, it would be one more script
+/// for [`find_preserved`] to choose from and a stale binary on disk. Called
+/// under the directory's install lock; a script that cannot be removed (one
+/// running on Windows) stays, and the record still decides.
+#[cfg(any(unix, windows))]
+fn remove_unrecorded_scripts(directory: &Path, recorded: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let preserved = entry
+            .file_name()
+            .as_encoded_bytes()
+            .ends_with(REAL_SUFFIX.as_bytes());
+        if !preserved || path == recorded || !path.is_file() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(with_suffix(&path, ".action"));
+        }
+    }
 }
 
 /// Serialize installs before reading or replacing either executable.
@@ -706,6 +735,13 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Never a launcher: a launcher preserved as the script, or started as a
 /// preserved script, would start kache again for the same path, without end
 /// (kunobi-ninja/kache#1808).
+///
+/// The launch record beside `invoked` decides which one: the launcher read
+/// that record to start kache, and a directory can hold another preserved
+/// script (Clippy's portable unit id names a build script anew in the
+/// directory Cargo keeps for it). A record whose script is gone runs nothing
+/// rather than another script found beside it. Only a directory without a
+/// record falls back to the scan.
 fn find_real(invoked: &Path) -> Option<PathBuf> {
     if invoked
         .as_os_str()
@@ -714,7 +750,44 @@ fn find_real(invoked: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    find_preserved(invoked).filter(|real| !is_launcher(real))
+    let preserved = match recorded_script(invoked) {
+        Some(recorded) => recorded.filter(|real| real.is_file()),
+        None => find_preserved(invoked),
+    };
+    preserved.filter(|real| !is_launcher(real))
+}
+
+/// The preserved script the launch record beside `invoked` names: `None`
+/// without a record, `Some(None)` for a record that names no script here.
+fn recorded_script(invoked: &Path) -> Option<Option<PathBuf>> {
+    let directory = invoked.parent()?;
+    let record = match std::fs::read(directory.join(LAUNCH_RECORD)) {
+        Ok(record) => record,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(None),
+    };
+    let name = record.split(|&byte| byte == 0).next().unwrap_or_default();
+    Some(record_script_name(name).map(|name| directory.join(name)))
+}
+
+/// A launch record's script name as a file name: it ends in the preserved
+/// suffix, has a stem and names no other directory.
+fn record_script_name(name: &[u8]) -> Option<&OsStr> {
+    if name.len() <= REAL_SUFFIX.len()
+        || !name.ends_with(REAL_SUFFIX.as_bytes())
+        || name.iter().any(|&byte| byte == b'/' || byte == b'\\')
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(OsStr::from_bytes(name))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(name).ok().map(OsStr::new)
+    }
 }
 
 /// Any preserved binary beside `invoked`, launcher or not.
