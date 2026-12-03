@@ -8434,6 +8434,67 @@ mod tests {
         );
     }
 
+    /// Clippy's portable unit id (`wrapper_unit_id`) compiles a build script
+    /// under a new name in the directory Cargo keeps for it, then links
+    /// Cargo's names to that output. A directory where an earlier build
+    /// installed the launcher under Cargo's id then holds two preserved
+    /// scripts; the launcher Cargo runs must still run the one its record
+    /// names, and the script no record names any more must not stay behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_renamed_in_its_directory_runs_the_recorded_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("debug/build/pkg-1111111111111111");
+        std::fs::create_dir_all(&unit).unwrap();
+        let cargo_named = unit.join("build_script_build-1111111111111111");
+        kache_fs::testutil::write_executable(&cargo_named, "#!/bin/sh\necho old\n");
+        install(&cargo_named).unwrap();
+
+        let portable = unit.join("build_script_build-2222222222222222");
+        kache_fs::testutil::write_executable(&portable, "#!/bin/sh\necho new\n");
+        install(&portable).unwrap();
+        std::fs::remove_file(&cargo_named).unwrap();
+        std::fs::hard_link(&portable, &cargo_named).unwrap();
+        let invoked = unit.join("build-script-build");
+        std::fs::hard_link(&cargo_named, &invoked).unwrap();
+
+        let recorded = with_suffix(&portable, REAL_SUFFIX);
+        assert_eq!(
+            launch_record(&unit).0,
+            "build_script_build-2222222222222222.kache-real"
+        );
+        assert_eq!(find_real(&invoked), Some(recorded.clone()));
+        assert_eq!(find_real(&cargo_named), Some(recorded.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&recorded).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        assert!(!with_suffix(&cargo_named, REAL_SUFFIX).exists());
+        assert!(!with_suffix(&cargo_named, ACTION_SUFFIX).exists());
+    }
+
+    /// A record whose preserved script is gone runs no other script found
+    /// beside it: that one belongs to an older build of the unit, and running
+    /// it would give the build that build's outputs.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_whose_script_is_gone_runs_no_other_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("debug/build/pkg-1111111111111111");
+        std::fs::create_dir_all(&unit).unwrap();
+        let portable = unit.join("build_script_build-2222222222222222");
+        kache_fs::testutil::write_executable(&portable, "#!/bin/sh\necho new\n");
+        install(&portable).unwrap();
+        let stale = unit.join("build_script_build-1111111111111111.kache-real");
+        kache_fs::testutil::write_executable(&stale, "#!/bin/sh\necho old\n");
+        std::fs::remove_file(with_suffix(&portable, REAL_SUFFIX)).unwrap();
+        let invoked = unit.join("build-script-build");
+        std::fs::hard_link(&portable, &invoked).unwrap();
+
+        assert_eq!(find_real(&invoked), None);
+        assert_eq!(find_real(&portable), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn is_launcher_compares_length_and_bytes() {
