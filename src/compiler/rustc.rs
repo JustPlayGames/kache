@@ -70,6 +70,10 @@ pub struct RustcCompiler {
     /// May a private compile take rustc's parallel front end
     /// ([`crate::rustc_threads`])?
     parallel_front_end: bool,
+    /// Where a compile for the store in the stored form leaves its graph
+    /// ([`crate::incremental_policy::StoredGraph`]). Without it the graph
+    /// is made all the same, and removed.
+    seed_pool: Option<crate::incremental_policy::SeedPool>,
     invocation_env: crate::invocation::InvocationEnv,
 }
 
@@ -89,8 +93,14 @@ impl RustcCompiler {
             base_dirs: Vec::new(),
             incremental_bootstrap: false,
             parallel_front_end: true,
+            seed_pool: None,
             invocation_env: env.clone(),
         }
+    }
+
+    pub(crate) fn with_seed_pool(mut self, pool: Option<crate::incremental_policy::SeedPool>) -> Self {
+        self.seed_pool = pool;
+        self
     }
 
     pub fn with_base_dirs(mut self, base_dirs: Vec<String>) -> Self {
@@ -350,6 +360,17 @@ impl RustcCompiler {
         on_dep_info: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<CompileResult> {
         let path_normalizer = self.path_normalizer(parsed);
+        // A workspace unit in the stored form compiles for the store as the
+        // kept lane compiles it, with a graph from empty: its key says so.
+        let stored_graph = (incremental_mode == compile::IncrementalMode::Strip
+            && lane == LinkLane::Cache
+            && skip_remap_override.is_none())
+        .then(|| crate::incremental_policy::StoredGraph::for_compile(parsed, all_args))
+        .flatten();
+        let (all_args, incremental_mode, skip_remap_override) = match &stored_graph {
+            Some(graph) => (graph.args(), compile::IncrementalMode::Stored, Some(true)),
+            None => (all_args, incremental_mode, skip_remap_override),
+        };
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
         // A private incremental compile that runs to its end may take rustc's
         // parallel front end (`KACHE_RUSTC_THREADS`). A stored one never does,
@@ -445,10 +466,17 @@ impl RustcCompiler {
         });
         // Capture can succeed before a later output-discovery error. Keep
         // the same retry barrier around the complete compiler result.
-        match metadata_sink {
+        let result = match metadata_sink {
             Some(sink) => sink.finish(result),
             None => result,
+        };
+        if let Some(graph) = stored_graph {
+            let succeeded = result
+                .as_ref()
+                .is_ok_and(|result| result.exit_code == 0 && !result.signaled && !result.stopped);
+            graph.finish(parsed, succeeded, self.seed_pool.as_ref());
         }
+        result
     }
 }
 

@@ -17,6 +17,10 @@ pub enum IncrementalMode {
         /// Set bootstrap only in this compiler child, after an explicit opt-in.
         bootstrap: bool,
     },
+    /// A compile for the store that makes a graph from empty in a folder
+    /// of its own ([`crate::incremental_policy::StoredGraph`]): the flag
+    /// stays, and the compile is otherwise the store's.
+    Stored,
 }
 
 /// Metadata can reach Cargo once the current attempt cannot be discarded.
@@ -327,11 +331,13 @@ pub(crate) fn run_rustc(
     // unit someone is editing gets incremental state from the adaptive lanes
     // instead, which preserve only a path Kache isolated and locked before
     // this call. CARGO_INCREMENTAL=0 alone would be too late: Cargo already
-    // put the codegen flag in argv before the wrapper runs.
+    // put the codegen flag in argv before the wrapper runs. A compile in the
+    // stored form keeps it, pointing at an empty folder of its own: its key
+    // tells that form apart, and a graph from empty decides nothing.
     let mut compiler_args: Vec<&String> = remap_args.iter().collect();
     compiler_args.extend(match incremental_mode {
         IncrementalMode::Strip => strip_incremental_flags(args),
-        IncrementalMode::PreserveIsolated { .. } => args.iter().collect(),
+        IncrementalMode::PreserveIsolated { .. } | IncrementalMode::Stored => args.iter().collect(),
     });
     // Cargo's own line fit when it used no response file, but the remapping
     // flags above make Kache's longer. Include them in the response file too:

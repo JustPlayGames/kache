@@ -132,23 +132,9 @@ impl Lease {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
         }
-        let Some(identity) =
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
-                .filter(|text| !text.is_empty())
-        else {
+        let Some(key) = seed_key(args, &normalized, &self.unit.policy_guard, bootstrap, &cwd) else {
             return isolated;
         };
-        let target = args
-            .target_dir()
-            .and_then(|target| relative(target.to_str()?, &cwd));
-        let key = portable_key(
-            args,
-            &normalized,
-            &self.unit.policy_guard,
-            bootstrap,
-            &identity,
-            target.as_deref(),
-        );
         let externs = ExternRecord::of(
             args,
             &cwd,
@@ -429,7 +415,7 @@ impl ExternRecord {
         })
     }
 
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         let mut text = format!("out-dir\t{}\n", self.out_dir);
         for (name, extern_digest) in &self.externs {
             text.push_str(&format!(
@@ -732,7 +718,7 @@ fn diagnostics_neutral(args: &[&String]) -> Vec<String> {
     kept
 }
 
-fn relative(value: &str, cwd: &Path) -> Option<String> {
+pub(super) fn relative(value: &str, cwd: &Path) -> Option<String> {
     let path = Path::new(value);
     match path.strip_prefix(cwd) {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
@@ -753,9 +739,36 @@ fn path_operand(flag: &str, value: &str, cwd: &Path) -> Option<String> {
     relative(value, cwd)
 }
 
+/// The key of the graph a compile of `args` with the portable arguments
+/// `normalized` makes in the checkout at `cwd`, its compiler run with
+/// `bootstrap` as `RUSTC_BOOTSTRAP`: the key a receiver looks a seed up by,
+/// for a graph from a kept unit's compile and from a stored one's alike
+/// ([`super::stored_seed`]).
+pub(super) fn seed_key(
+    args: &RustcArgs,
+    normalized: &[String],
+    guard: &[u8],
+    bootstrap: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+) -> Option<String> {
+    let identity = crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
+        .filter(|text| !text.is_empty())?;
+    let target = args
+        .target_dir()
+        .and_then(|target| relative(target.to_str()?, cwd));
+    Some(portable_key(
+        args,
+        normalized,
+        guard,
+        bootstrap,
+        &identity,
+        target.as_deref(),
+    ))
+}
+
 /// An allowlist prevents treating a cfg string or an unknown flag's operand
 /// as a filesystem path. Unmodeled flags decline portable seeding.
-fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<Vec<String>> {
+pub(super) fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<Vec<String>> {
     let source = source?;
     // Absolute and relative source operands produce different file!() values
     // even with remap-cwd-prefix. Keep that caller-visible choice intact.

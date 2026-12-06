@@ -35,11 +35,14 @@ mod cleanup;
 pub(crate) mod private_outputs;
 pub(crate) mod reused_metadata;
 mod seed_pool;
+mod stored_seed;
 mod worktree_seed;
 pub(crate) use cleanup::{IDLE_SWEEP_INTERVAL, preview_stale, prune_idle, prune_stale};
 pub(crate) use worktree_seed::{compiler_supports_automatic_seed, seeds_its_compiler};
 pub(crate) use worktree_seed::{kept_donors, mark_keep_all, register_kept_donor};
 pub(crate) use seed_pool::{adopt as adopt_seeds, profile as seed_pool_profile};
+pub(crate) use stored_seed::{SeedPool, StoredGraph, note_edited, stays_local, stored_form};
+pub(crate) use stored_seed::args_for as stored_form_args;
 
 /// Sibling of Cargo's `<profile>/incremental` that holds every managed unit.
 const AUTO_ROOT: &str = "incremental.kache-auto";

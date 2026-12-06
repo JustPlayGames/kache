@@ -6766,6 +6766,17 @@ fn compute_key_into(
     };
     tracing::trace!("[key:{}] remap={}", crate_name, remap);
 
+    // The stored form makes other bytes than a plain compile (a graph from
+    // empty puts every item's span in the crate hash), and rustc remaps only
+    // the checkout in it: a file read under the target folder is named by
+    // its place there, one outside the checkout by its own path.
+    if crate::incremental_policy::stored_form(args) {
+        let sources = dep_info
+            .as_ref()
+            .map_or(&[][..], |dep_info| &dep_info.source_files[..]);
+        fold_stored_form(&mut hasher, args, invocation, sources);
+    }
+
     let legacy = hasher.legacy_digest();
     let (hash, fields) = hasher.finalize_with_fields();
     out.fields = Some(fields);
@@ -6776,6 +6787,53 @@ fn compute_key_into(
         .zip(legacy)
         .map(|(bridge, digest)| (bridge.from, digest.to_hex().to_string()));
     Ok(key)
+}
+
+/// What a key of the stored form folds beyond its arguments
+/// ([`crate::incremental_policy::StoredGraph`]): the form; the target
+/// folder's place in the checkout when a source lies in it; and the path of
+/// each source outside the checkout. A unit that reads neither keys alike in
+/// every checkout, its target folder wherever.
+fn fold_stored_form<H: KeyFold>(
+    hasher: &mut H,
+    args: &RustcArgs,
+    invocation: &InvocationEnv,
+    sources: &[PathBuf],
+) {
+    hasher.update(b"stored_form:v1\n");
+    let (Some(cwd), Some(target)) = (invocation.cwd(), args.target_dir()) else {
+        return;
+    };
+    let mut target_read = false;
+    let mut outside: Vec<&Path> = Vec::new();
+    for source in sources {
+        let Some(path) = invocation.resolve(source) else {
+            continue;
+        };
+        if path.starts_with(&target) {
+            target_read = true;
+        } else if !path.starts_with(cwd) {
+            outside.push(source);
+        }
+    }
+    if target_read {
+        // Inside the checkout the cwd remap names it by its place there.
+        let place = target.strip_prefix(cwd).unwrap_or(&target);
+        fold_field(
+            hasher,
+            b"stored_form_target:",
+            place.as_os_str().as_encoded_bytes(),
+        );
+    }
+    outside.sort_unstable();
+    outside.dedup();
+    for source in outside {
+        fold_field(
+            hasher,
+            b"stored_form_outside:",
+            source.as_os_str().as_encoded_bytes(),
+        );
+    }
 }
 
 /// `key`, unless key computation read a variable its snapshot does not hold.

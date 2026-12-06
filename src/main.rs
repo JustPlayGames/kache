@@ -2017,6 +2017,17 @@ fn run_compiler_invocation_inner(
             // on the flag is the compile's own, its key's and its entry's.
             let tpde = rustc_tpde::args_for(args, &env);
             let args = tpde.as_deref().unwrap_or(args);
+            // A workspace unit's stored form, which makes its graph as it
+            // compiles for the store: its cwd remap is the compile's own,
+            // its key's and its entry's from here on too.
+            let stored_form = incremental_policy::stored_form_args(
+                args,
+                &env,
+                config.seed_incremental
+                    && config.keep_incremental != config::KeepIncremental::Off,
+                |parsed| wrapper::seed_cache_dir(&config, parsed),
+            );
+            let args = stored_form.as_deref().unwrap_or(args);
             // Started here so the trace also covers the OUT_DIR alias check.
             let trace = phase_trace::start_for("rustc", args, &env);
             package_dirs::respell_for(&mut env);

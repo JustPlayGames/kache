@@ -21,7 +21,7 @@ use super::*;
 use std::io;
 
 /// Under a store's cache folder: the profiles of adopted units.
-const POOL: &str = "seed-pool";
+pub(super) const POOL: &str = "seed-pool";
 /// In an adopted unit: its bytes. The file's time is the unit's last use.
 const ENTRY: &str = "seed-pool-entry";
 /// Under the pool: held while units come in or go.
@@ -353,6 +353,131 @@ fn adopt_unit(
     Some((bytes, previous.is_some()))
 }
 
+/// Put the graph a compile for the store made in `graph` into the pool under
+/// `cache_dir`, in its profile `suffix`, as the seed `key` with the record
+/// `externs` ([`super::stored_seed`]): moved when the pool is on its volume,
+/// copied otherwise. It replaces the pool's unit of that seed, and the pool
+/// stays under `max_bytes`. Whether the pool took it; the caller removes what
+/// is left of `graph`.
+pub(super) fn publish_stored(
+    cache_dir: &Path,
+    suffix: &Path,
+    graph: &Path,
+    key: &str,
+    externs: Option<&worktree_seed::ExternRecord>,
+    max_bytes: u64,
+) -> bool {
+    if !valid_hex_digest(key) || !nonempty_real_directory(graph) {
+        return false;
+    }
+    let Some(pool) = fs::create_dir_all(cache_dir)
+        .and_then(|()| fs::canonicalize(cache_dir))
+        .ok()
+        .map(|cache| cache.join(POOL))
+    else {
+        return false;
+    };
+    if !ensure_real_directory(&pool) || !ensure_profile(&pool, suffix) {
+        return false;
+    }
+    let Ok(_lock) = lock_pool(&pool) else {
+        return false;
+    };
+    let into_root = pool.join(suffix).join(AUTO_ROOT);
+    let units = into_root.join(POLICY_VERSION);
+    sweep_stages(&units);
+    let Ok(stage) = tempfile::Builder::new().prefix(STAGE).tempdir_in(&units) else {
+        return false;
+    };
+    let rustc = stage.path().join("rustc");
+    let moved = fs::rename(graph, &rustc).is_ok() || {
+        let mut budget = worktree_seed::CopyBudget {
+            files: worktree_seed::MAX_COPY_FILES,
+            bytes: worktree_seed::MAX_COPY_BYTES,
+        };
+        fs::create_dir(&rustc).is_ok()
+            && worktree_seed::copy_tree(graph, &rustc, &mut budget, 0).is_ok()
+    };
+    if !moved {
+        return false;
+    }
+    cleanup::drop_superseded_sessions(&rustc);
+    let recorded = File::create(stage.path().join("unit.lock")).is_ok()
+        && externs.is_none_or(|externs| {
+            worktree_seed::write_small_file(
+                stage.path(),
+                &stage.path().join(worktree_seed::EXTERNS),
+                externs.render().as_bytes(),
+            )
+        })
+        && worktree_seed::write_small_file(
+            stage.path(),
+            &stage.path().join(worktree_seed::MARKER),
+            key.as_bytes(),
+        );
+    let Some(bytes) = tree_bytes(stage.path()).filter(|bytes| recorded && *bytes <= max_bytes)
+    else {
+        return false;
+    };
+    if fs::write(stage.path().join(ENTRY), format!("{bytes}\n")).is_err() {
+        return false;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut hasher = blake3::Hasher::new();
+    fold(&mut hasher, b"kache-stored-seed");
+    fold(&mut hasher, key.as_bytes());
+    fold(&mut hasher, &nanos.to_le_bytes());
+    fold(&mut hasher, &std::process::id().to_le_bytes());
+    let unit_key = hasher.finalize().to_hex().to_string();
+    let unit = unit_at(&into_root, &unit_key);
+    let index_entry = into_root.join(worktree_seed::SEEDS).join(key);
+    let previous = fs::read_to_string(&index_entry)
+        .ok()
+        .filter(|name| valid_hex_digest(name) && name != &unit_key);
+    if fs::rename(stage.path(), &unit.unit_dir).is_err() {
+        return false;
+    }
+    let _ = stage.keep();
+    if !worktree_seed::write_small_file(
+        &into_root.join(worktree_seed::SEEDS),
+        &index_entry,
+        unit_key.as_bytes(),
+    ) {
+        discard(&unit);
+        return false;
+    }
+    if let Some(previous) = &previous {
+        discard(&unit_at(&into_root, previous));
+    }
+    evict(&pool, max_bytes, &mut Adopted::default());
+    true
+}
+
+/// Folders a stored graph is staged in under a profile's units, named so
+/// that no unit lookup takes them ([`valid_hex_digest`]).
+const STAGE: &str = ".stored-";
+/// A stage left this long was a publication's that never finished.
+const ABANDONED_STAGE: Duration = Duration::from_secs(24 * 3600);
+
+fn sweep_stages(units: &Path) {
+    let Ok(entries) = fs::read_dir(units) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.file_name().to_str().is_some_and(|name| name.starts_with(STAGE))
+            && fs::symlink_metadata(entry.path())
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > ABANDONED_STAGE);
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Copy `unit` (its newest sessions, its record and marker) to `adopted`,
 /// as an import copies a donor's: for a checkout on another volume than the
 /// pool. The unit stays where it is.
@@ -549,6 +674,37 @@ mod tests {
         ])
         .unwrap();
         AdaptiveUnit::eligible(&args, b"guard").unwrap()
+    }
+
+    /// The pool keeps one graph of a seed, however often the store's
+    /// compiles make it: a newer one replaces the older.
+    #[test]
+    fn a_stored_graph_replaces_the_pools_older_graph_of_its_seed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let key = "a".repeat(64);
+        let session = "sample-1/s-1-a-b";
+        let publish = |bytes: &[u8]| {
+            let graph = temp.path().join("graph");
+            fs::create_dir_all(graph.join(session)).unwrap();
+            fs::write(graph.join(session).join("dep-graph.bin"), bytes).unwrap();
+            assert!(publish_stored(&cache, Path::new("debug"), &graph, &key, None, 1 << 20));
+            assert!(!graph.exists());
+        };
+        publish(b"first");
+        publish(b"second");
+        let root = profile(&cache, Path::new("debug")).unwrap().join(AUTO_ROOT);
+        let units: Vec<String> = fs::read_dir(root.join(POLICY_VERSION))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        let named = fs::read_to_string(root.join(worktree_seed::SEEDS).join(&key)).unwrap();
+        assert_eq!(units, std::slice::from_ref(&named));
+        assert_eq!(
+            fs::read(root.join(POLICY_VERSION).join(named).join("rustc").join(session).join("dep-graph.bin")).unwrap(),
+            b"second"
+        );
     }
 
     /// Adopt the checkout `name` under `root` into the pool of `cache`, then

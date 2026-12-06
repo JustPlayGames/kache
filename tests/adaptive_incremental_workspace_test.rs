@@ -132,13 +132,24 @@ fn purge_crate(project: &Path, cache_dir: &Path, crate_name: &str) {
 /// every setting that changes adaptive mode, deferral or what is stored left
 /// at its default.
 fn build_command(project: &Path, cache_dir: &Path, target_dir: &Path, package: &str) -> Command {
+    cargo_command("build", project, cache_dir, target_dir, package)
+}
+
+/// `cargo <subcommand> -p <package>` of `project`, as [`build_command`].
+fn cargo_command(
+    subcommand: &str,
+    project: &Path,
+    cache_dir: &Path,
+    target_dir: &Path,
+    package: &str,
+) -> Command {
     let mut command = hermetic_command(
         "cargo",
         cache_dir,
         Some(&project.join("missing-kache.toml")),
     );
     command
-        .args(["build", "--offline", "--quiet", "-p", package])
+        .args([subcommand, "--offline", "--quiet", "-p", package])
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
@@ -1134,6 +1145,104 @@ fn a_graph_made_against_another_library_is_imported_and_told_apart() {
     assert_eq!(build(&third, "private", 1)["result"], "local_hit");
     edit_middle(&third, future + 4);
     assert_seed(&build(&third, "private", 2), "imported", Some(&station));
+}
+
+/// A store's compile of a crate that a checkout on the machine edits keeps
+/// the graph it makes: a fresh checkout restores the crate from the store,
+/// keyed alike in every checkout, and its first edit starts from that graph
+/// in the seed pool instead of compiling the crate whole. Before anyone
+/// edits the crate, a stored compile keeps no graph.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fresh_checkouts_first_edit_starts_from_the_graph_a_stored_compile_made() {
+    if git_missing() {
+        return;
+    }
+    let checkouts = tempfile::tempdir().unwrap();
+    let root = checkout_path(checkouts.path());
+    let [editor, producer, receiver] = ["editor", "producer", "receiver"].map(|name| root.join(name));
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let pool = checkout_path(cache.path()).join("seed-pool");
+    let future = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3_600;
+    // This check's event for the middle crate: a check's metadata names no
+    // path of the machine, so its stored compile takes the stored form.
+    let build = |project: &Path, answer: u64| {
+        settle_writes(&[project]);
+        let before = crate_events(cache.path(), "adaptive_mid").len();
+        let target = project.join("target");
+        let output = cargo_command("check", project, cache.path(), &target, "adaptive-app")
+            .env("KACHE_SHARED_REF", "shared")
+            .env("KACHE_KEEP_INCREMENTAL", "private")
+            // rustc takes its cwd remap without a nightly compiler.
+            .env("RUSTC_BOOTSTRAP", "1")
+            .output()
+            .expect("failed to build the workspace fixture");
+        assert!(
+            output.status.success(),
+            "check failed for {answer}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let events = crate_events(cache.path(), "adaptive_mid");
+        assert_eq!(events.len(), before + 1, "events: {events:#?}");
+        events.into_iter().nth(before).unwrap()
+    };
+    let edit_middle = |project: &Path, mtime: i64| {
+        let source = project.join("mid/src/lib.rs");
+        fs::write(
+            &source,
+            "pub fn answer() -> u64 { adaptive_lib::answer() + 1 }\n",
+        )
+        .unwrap();
+        filetime::set_file_mtime(&source, FileTime::from_unix_time(mtime, 0)).unwrap();
+    };
+    let seed = |event: &Value| {
+        assert_passthrough(event, "incremental kept: changed here");
+        (
+            event["incremental_seed_attempt"].as_str().unwrap_or("").to_owned(),
+            event["incremental_seed"].as_str().map(PathBuf::from),
+        )
+    };
+    let pool_units = || {
+        fs::read_dir(pool.join("debug/incremental.kache-auto/v2")).map_or(0, |units| {
+            units
+                .flatten()
+                .filter(|unit| !unit.file_name().to_string_lossy().starts_with('.'))
+                .count()
+        })
+    };
+    for (project, answer) in [(&editor, 7), (&producer, 1), (&receiver, 1)] {
+        create_workspace(project);
+        write_answer(project, answer);
+        commit_shared(project);
+    }
+
+    // Nobody edits the middle crate yet: its stored compile keeps no graph.
+    assert_eq!(build(&editor, 7)["result"], "miss");
+    assert_eq!(pool_units(), 0);
+    edit_middle(&editor, future + 1);
+    assert_eq!(seed(&build(&editor, 8)).0, "no-donor");
+
+    // Now it is edited: the store's compile of it on another library keeps
+    // its graph for the pool.
+    assert_eq!(build(&producer, 1)["result"], "miss");
+    assert_eq!(pool_units(), 1);
+
+    // A fresh checkout restores the crate, and its first edit starts from
+    // the pool's graph, made against its own libraries.
+    assert_eq!(build(&receiver, 1)["result"], "local_hit");
+    edit_middle(&receiver, future + 2);
+    let (attempt, donor) = seed(&build(&receiver, 2));
+    assert_eq!(attempt, "imported");
+    assert!(
+        donor.as_deref().is_some_and(|donor| donor.starts_with(&pool)),
+        "donor {donor:?} is not the pool {}",
+        pool.display()
+    );
 }
 
 /// `cargo build -p <package>` of `project` into its `target`, through Kache

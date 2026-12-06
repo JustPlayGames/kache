@@ -266,6 +266,9 @@ impl UnitLane {
     }
 }
 
+/// The kept lane's reason for a unit its checkout changed.
+const CHANGED_HERE: &str = "incremental kept: changed here";
+
 /// Whether every managed unit of this invocation takes the kept lane.
 fn keeps_every_unit(config: &Config) -> bool {
     config.keep_incremental == KeepIncremental::All && !config.preserve_incremental
@@ -325,7 +328,7 @@ fn unit_lane(
             UnitLane::Cache
         }
         crate::shared_tree::Tree::Changed => {
-            UnitLane::Kept("incremental kept: changed here".into())
+            UnitLane::Kept(CHANGED_HERE.into())
         }
         // Short of the shared tree holding it, a kept unit stays kept: an
         // adaptive lane's miss or a hit would remove its graph, and a Git
@@ -4008,6 +4011,7 @@ pub(crate) fn run_for(
     let args = compiler
         .parse(wrapper_args)
         .context("parsing rustc arguments")?;
+    let compiler = compiler.with_seed_pool(stored_seed_pool(config, &args));
     let consumer = if cfg!(unix) && config.build_script_hermetic {
         crate::build_script::ConsumerOutDir::for_compile(config, env)
     } else {
@@ -5126,7 +5130,7 @@ fn run_parsed_rustc(
                 &event_root,
                 start,
                 lease,
-                "incremental kept: changed here",
+                CHANGED_HERE,
                 None,
                 key_record,
             );
@@ -5398,7 +5402,7 @@ fn run_parsed_rustc(
                 &event_root,
                 start,
                 lease,
-                "incremental kept: changed here",
+                CHANGED_HERE,
                 Some((&cache_key, key_ms, key_hash_stats, lookup_ms)),
                 key_record,
             );
@@ -10376,6 +10380,32 @@ fn automatic_seeding_enabled(config: &Config, args: &RustcArgs) -> bool {
         .is_some_and(|version| crate::incremental_policy::compiler_supports_automatic_seed(&version))
 }
 
+/// The store folder a compile of `args` routes to, whose seed pool holds
+/// the graphs and the crates the machine edits.
+pub(crate) fn seed_cache_dir(config: &Config, args: &RustcArgs) -> PathBuf {
+    config
+        .routed_for_path_for(&volume_route_path_rustc(args), args.invocation_env())
+        .cache_dir
+        .clone()
+}
+
+/// Where a compile of `args` for the store leaves the graph it makes in the
+/// stored form ([`crate::incremental_policy::StoredGraph`]): the pool a
+/// receiver of this target's profile looks in ([`automatic_worktree_donors`]).
+fn stored_seed_pool(
+    config: &Config,
+    args: &RustcArgs,
+) -> Option<crate::incremental_policy::SeedPool> {
+    if !crate::incremental_policy::stored_form(args) {
+        return None;
+    }
+    Some(crate::incremental_policy::SeedPool::new(
+        seed_cache_dir(config, args),
+        config.seed_pool_max_size,
+        &adaptive_policy_guard(config),
+    ))
+}
+
 fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> {
     let Some(target) = args.target_dir() else {
         return Vec::new();
@@ -10500,6 +10530,11 @@ fn adaptive_incremental_with_event<R: Into<String>>(
 ) -> Result<i32> {
     let reason = reason.into();
     let kind = lease.kind();
+    // A crate the checkout changed: the store's compiles of it keep their
+    // graphs for the next checkout's first edit of it.
+    if reason == CHANGED_HERE && automatic_seeding_enabled(config, args) {
+        crate::incremental_policy::note_edited(&seed_cache_dir(config, args), crate_name);
+    }
     // Read before the seed fills it: a kept unit without a graph compiles
     // as long as a miss, from a donor's or whole.
     let starts_without_graph = lease.needs_worktree_donor();
