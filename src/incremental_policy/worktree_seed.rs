@@ -847,7 +847,7 @@ pub(super) fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) 
             if attached.is_none() {
                 result.push(iter.next()?.clone());
             }
-        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") {
+        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") || joined_lint_level(arg) {
             result.push(arg.clone());
         } else if !arg.starts_with('-') && arg == source && !saw_source {
             result.push(arg.clone());
@@ -857,6 +857,15 @@ pub(super) fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) 
         }
     }
     (remap_count == 1 && saw_source).then_some(result)
+}
+
+/// A lint level with its lint joined to the flag, as `-Aclippy::name` or
+/// `-Dwarnings`: rustc's own spelling, which names no path.
+fn joined_lint_level(arg: &str) -> bool {
+    ["-A", "-W", "-D", "-F"]
+        .iter()
+        .find_map(|flag| arg.strip_prefix(flag))
+        .is_some_and(|lint| !lint.is_empty() && !lint.starts_with('='))
 }
 
 /// Whether `profile` is its own canonical path: no symlinked ancestor.
@@ -1343,6 +1352,9 @@ mod tests {
             "--cfg".into(),
             literal.clone(),
             linker.clone(),
+            // Lint levels joined to their flag, as Clippy's wrappers pass them.
+            "-Aclippy::large_unopt_stack_frames".into(),
+            "-Dwarnings".into(),
             remap.clone(),
         ];
         let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd).unwrap();
@@ -1360,6 +1372,8 @@ mod tests {
                 "--cfg".into(),
                 literal,
                 linker,
+                "-Aclippy::large_unopt_stack_frames".into(),
+                "-Dwarnings".into(),
                 remap,
             ]
         );
