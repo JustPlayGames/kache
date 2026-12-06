@@ -77,6 +77,7 @@ mod remote_resilience;
 mod report;
 mod run_diff;
 mod rustc_threads;
+mod rustc_tpde;
 mod savings;
 mod scheduler;
 mod service;
@@ -2012,6 +2013,10 @@ fn run_compiler_invocation_inner(
             // Cargo's first call for a target directory it has not built:
             // let the daemon copy registry units in before Cargo looks.
             target_seed::before_probe_for(&config, args, &env);
+            // TPDE for the compiles it suits (`KACHE_RUSTC_TPDE`): from here
+            // on the flag is the compile's own, its key's and its entry's.
+            let tpde = rustc_tpde::args_for(args, &env);
+            let args = tpde.as_deref().unwrap_or(args);
             // Started here so the trace also covers the OUT_DIR alias check.
             let trace = phase_trace::start_for("rustc", args, &env);
             package_dirs::respell_for(&mut env);

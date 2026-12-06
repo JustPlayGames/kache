@@ -14461,6 +14461,36 @@ fn codegen_backend_dylib_is_keyed_by_content_not_path() {
     );
 }
 
+/// `-Zllvm-tpde` loads a plugin from the sysroot that `rustc -vV` does not
+/// describe: a plugin built again for the same rustc must key its units
+/// anew, and a unit without the flag never reads it.
+#[test]
+fn a_tpde_unit_is_keyed_by_its_plugin() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let sysroot = dir.path().join("sysroot");
+    let version = get_rustc_version(Path::new("rustc")).unwrap();
+    let plugin = crate::rustc_tpde::plugin_in(&sysroot, rustc_host_triple(&version).unwrap());
+    std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    std::fs::write(&plugin, b"plugin-v1").unwrap();
+    let sysroot = sysroot.to_string_lossy().into_owned();
+    let key = |flags: &[&str]| {
+        let mut extra = vec!["--sysroot", sysroot.as_str()];
+        extra.extend_from_slice(flags);
+        key_of_flags(&flag_base(&source, &extra))
+    };
+
+    let (tpde, plain) = (key(&["-Zllvm-tpde=try"]), key(&[]));
+    assert_ne!(tpde, plain, "TPDE's machine code is not LLVM's");
+    std::fs::write(&plugin, b"plugin-v2").unwrap();
+    assert_ne!(key(&["-Zllvm-tpde=try"]), tpde, "a rebuilt plugin must change the key");
+    assert_eq!(key(&[]), plain, "a unit without the flag never reads the plugin");
+    std::fs::write(&plugin, b"plugin-v1").unwrap();
+    assert_eq!(key(&["-Zllvm-tpde=try"]), tpde, "the same plugin bytes, the same key");
+}
+
 /// `<sysroot>/lib/rustlib/<host>/codegen-backends`, created, for the rustc
 /// the key tests run.
 fn sysroot_codegen_backends(sysroot: &Path) -> PathBuf {

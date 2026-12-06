@@ -6463,6 +6463,21 @@ fn compute_key_into(
         }
     }
 
+    // The TPDE back end (`-Zllvm-tpde`) is a plugin in the toolchain's
+    // sysroot that `rustc -vV` does not describe: a plugin built again for
+    // the same rustc writes other machine code under the same version.
+    if crate::rustc_tpde::names_tpde(&args.unstable_flags) {
+        let content = match tpde_plugin_for(args, &rustc_version, invocation) {
+            Some(plugin) => file_hasher
+                .hash(&plugin)
+                .with_context(|| format!("hashing the TPDE plugin {}", plugin.display()))?,
+            None => "absent".to_string(),
+        };
+        hasher.set_group("args");
+        fold_field(&mut hasher, b"tpde_plugin_content.v1:", content.as_bytes());
+        tracing::trace!("[key:{}] tpde_plugin_content:{}", crate_name, content);
+    }
+
     // Parallel frontend compilation changes the compiler execution mode and
     // can affect emitted artifacts. Preserve occurrence order because rustc
     // applies repeated values last-wins.
@@ -14089,6 +14104,30 @@ pub(crate) fn toolchain_codegen_backends_for(
         "codegen backend {name} is not installed in the toolchain"
     );
     Ok(found)
+}
+
+/// The TPDE plugin rustc loads for `-Zllvm-tpde`: `tpde-plugin` in the host
+/// library folder of the first sysroot that has one, an explicit `--sysroot`
+/// before the toolchain's own (rustc_codegen_llvm's `TpdeWrapper`); `None`
+/// when no sysroot has one. In a double-wrapper invocation the host and the
+/// sysroot are the inner rustc's.
+pub(crate) fn tpde_plugin_for(
+    args: &RustcArgs,
+    rustc_version: &str,
+    env: &InvocationEnv,
+) -> Option<PathBuf> {
+    let rustc_version = rustc_version_for_native_link(args, rustc_version, |rustc| {
+        get_rustc_version_for(rustc, env)
+    })
+    .ok()?;
+    let host = rustc_host_triple(&rustc_version)?;
+    let rustc = args.inner_rustc.as_deref().unwrap_or(&args.rustc);
+    args.sysroot
+        .iter()
+        .filter_map(|root| env.resolve(root))
+        .chain(default_rustc_sysroot_for(rustc, env))
+        .map(|sysroot| crate::rustc_tpde::plugin_in(&sysroot, host))
+        .find(|plugin| plugin.is_file())
 }
 
 /// `{DLL_PREFIX}rustc_codegen_<name>[-<release>]{DLL_SUFFIX}` in each
