@@ -8311,10 +8311,12 @@ fn stored_or_peer_compiled(
 /// ([`crate::compile::STOPS_LINKING_COMPILES`]): a linker outliving rustc
 /// could write over the restored output. Never with the parallel frontend:
 /// its threads hold jobserver tokens from before the dep-info, which a
-/// stopped compile never returns (Cargo's `-j` shrinks with every stop).
+/// stopped compile never returns (Cargo's `-j` shrinks with every stop). A
+/// nightly's rustc runs it unless the compile asks for one thread
+/// ([`crate::rustc_threads::runs_parallel_front_end`]).
 fn stop_on_hit_allowed(args: &RustcArgs) -> bool {
     args.reports_artifacts()
-        && !args.runs_parallel_frontend()
+        && !crate::rustc_threads::runs_parallel_front_end(args, args.invocation_env())
         && (!args.invokes_linker() || crate::compile::STOPS_LINKING_COMPILES)
 }
 

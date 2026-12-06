@@ -44,6 +44,25 @@ pub(crate) struct Threads {
     pub(crate) bootstrap: bool,
 }
 
+/// Whether `parsed` runs rustc's parallel front end: the count it names
+/// (`-Z threads`, the last one winning; `--jobs-frontend`, likewise), else
+/// its toolchain's default, which is two threads on a nightly's rustc (and a
+/// local build's) and one on a release's. Clippy's driver is asked about the
+/// rustc under it; a rustc that cannot be asked counts as a release's.
+pub(crate) fn runs_parallel_front_end(parsed: &RustcArgs, env: &InvocationEnv) -> bool {
+    if chooses(&parsed.all_args, "threads") {
+        return parsed.runs_parallel_frontend();
+    }
+    if let Some(jobs) = parsed.frontend_jobs.last() {
+        return jobs.trim() != "1";
+    }
+    let compiler = parsed.inner_rustc.as_deref().unwrap_or(&parsed.rustc);
+    crate::cache_key::rustc_version_text_for(compiler, env)
+        .as_deref()
+        .and_then(accepts_unstable)
+        .unwrap_or(false)
+}
+
 /// The thread count `value` asks for: 2 or more, at most [`MAX_THREADS`].
 pub(crate) fn count(value: Option<&str>) -> Option<u32> {
     let threads: u32 = value?.trim().parse().ok()?;
@@ -99,7 +118,7 @@ fn plan(threads: u32, args: &[String], unstable_allowed: bool) -> Threads {
 
 /// Whether `rustc -vV`'s text is a toolchain that takes `-Z` as it is: a
 /// nightly or a local build. `None` when the text names no release.
-fn accepts_unstable(version: &str) -> Option<bool> {
+pub(crate) fn accepts_unstable(version: &str) -> Option<bool> {
     let release = version
         .lines()
         .find_map(|line| line.strip_prefix("release: "))
@@ -173,6 +192,45 @@ mod tests {
             "allow-features"
         ));
         assert!(!chooses(&args(&["--cfg", "threads"]), "threads"));
+    }
+
+    /// A nightly's rustc starts two front-end threads unless the compile
+    /// names a count, so a stop at its dep-info would keep jobserver tokens;
+    /// a release's starts one.
+    #[cfg(unix)]
+    #[test]
+    fn a_nightly_runs_the_parallel_front_end_unless_told_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut env = InvocationEnv::from_parts(
+            Vec::<(std::ffi::OsString, std::ffi::OsString)>::new(),
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        env.set("KACHE_CACHE_DIR", root.join("cache"));
+        let rustc = |name: &str, release: &str| {
+            let path = root.join(name);
+            kache_fs::testutil::write_executable(
+                &path,
+                format!("#!/bin/sh\nprintf 'rustc {release} (fixture)\\nrelease: {release}\\n'\n"),
+            );
+            path.to_string_lossy().into_owned()
+        };
+        let (nightly, stable) = (rustc("nightly", "1.102.0-nightly"), rustc("stable", "1.100.1"));
+        let runs = |rustc: &str, extra: &[&str]| {
+            let mut list = vec![rustc, "--crate-name", "a", "a.rs"];
+            list.extend_from_slice(extra);
+            let parsed = RustcArgs::parse_for(&args(&list), &env).unwrap();
+            runs_parallel_front_end(&parsed, &env)
+        };
+        assert!(runs(&nightly, &[]), "a nightly's default is two threads");
+        assert!(!runs(&nightly, &["-Zthreads=1"]));
+        assert!(!runs(&nightly, &["-Z", "threads=1"]));
+        assert!(!runs(&nightly, &["--jobs-frontend=1"]));
+        assert!(!runs(&stable, &[]), "a release's default is one thread");
+        assert!(runs(&stable, &["-Zthreads=8"]));
+        assert!(runs(&stable, &["--jobs-frontend=4"]));
     }
 
     #[test]

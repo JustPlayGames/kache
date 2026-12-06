@@ -16017,3 +16017,51 @@ fn only_a_registry_package_names_its_version_for_eviction() {
     );
     assert_eq!(registry_package(&unnamed), None);
 }
+
+/// A compile started before its key is stopped on a hit only where rustc's
+/// front end is serial: a nightly's rustc runs two threads by default, which
+/// hold jobserver tokens a stopped compile never returns.
+#[cfg(unix)]
+#[test]
+fn a_nightly_compile_is_never_stopped_at_its_dep_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut env = crate::invocation::InvocationEnv::from_parts(
+        Vec::<(OsString, OsString)>::new(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    env.set("KACHE_CACHE_DIR", root.join("cache"));
+    let rustc = |name: &str, release: &str| {
+        let path = root.join(name);
+        kache_fs::testutil::write_executable(
+            &path,
+            format!("#!/bin/sh\nprintf 'rustc {release} (fixture)\\nrelease: {release}\\n'\n"),
+        );
+        path.to_string_lossy().into_owned()
+    };
+    let (nightly, stable) = (rustc("nightly", "1.102.0-nightly"), rustc("stable", "1.100.1"));
+    let allowed = |rustc: &str, extra: &[&str]| {
+        let mut args: Vec<String> = [
+            rustc,
+            "--crate-name",
+            "a",
+            "a.rs",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "--error-format=json",
+            "--json=diagnostic-rendered-ansi,artifacts",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        stop_on_hit_allowed(&RustcArgs::parse_for(&args, &env).unwrap())
+    };
+    assert!(allowed(&stable, &[]), "a release's rustc is serial");
+    assert!(!allowed(&nightly, &[]), "a nightly's rustc starts two front-end threads");
+    assert!(allowed(&nightly, &["-Zthreads=1"]));
+    assert!(!allowed(&stable, &["-Zthreads=8"]));
+}
