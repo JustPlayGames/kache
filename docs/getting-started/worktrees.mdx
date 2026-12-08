@@ -32,7 +32,7 @@ remain the normal setup.
 | New-target seeding | Compatible registry/git dependency units already built in another checkout | Cargo checks the copied metadata and decides what is Fresh |
 | Managed incremental state | Private compiler state for a unit being edited | rustc rebuilds the changed parts; this path is not an artifact-cache hit |
 
-New-target seeding defaults to on through `cache.seed_new_targets`. It runs before
+New-target seeding defaults to off through `cache.seed_new_targets`. Turned on, it runs before
 Cargo checks a new target reached through the Cargo shim. See
 [New checkouts](/docs/getting-started/configuration#new-checkouts) for eligibility.
 

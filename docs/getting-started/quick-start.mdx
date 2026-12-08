@@ -70,7 +70,7 @@ kache stats --full --last-build --root "$kache_trial/second"
 
 A session can include nearby or concurrent Cargo commands in one root; it is not an exact Cargo invocation ID. Only completed, retained compiler events appear. See the [command reference](/docs/commands/reference#the-full-report) for the selection rules.
 
-By default Kache also [seeds a new target directory](/docs/getting-started/configuration#new-checkouts) with the registry and git dependency units that another checkout built with the same `rustc` in the host `debug` profile. In this walkthrough the second worktree usually gets the first one's dependencies this way. Cargo finds them fresh and skips them, so the report counts them neither as hits nor as compiles, and most hits come from your workspace's own crates. To send every crate through the cache, run the second build with `KACHE_SEED_NEW_TARGETS=0`.
+Every crate of the second worktree goes through the cache. With [new-target seeding](/docs/getting-started/configuration#new-checkouts) turned on (`KACHE_SEED_NEW_TARGETS=1`), Kache instead copies the registry and git dependency units that another checkout built with the same `rustc` in the host `debug` profile into the new target directory. Cargo finds them fresh and skips them, so the report counts them neither as hits nor as compiles.
 
 The report's Time saved row is compile work avoided: the summed compile time of the entries that hit, not elapsed build time saved. This example demonstrates reuse; a speed comparison needs repeated measurements of the same workload. Rust hits also do not prove that C or C++ compilations were cached.
 

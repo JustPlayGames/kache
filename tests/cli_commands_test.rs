@@ -5844,6 +5844,7 @@ fn the_target_info_probe_seeds_a_new_checkout() {
                 .current_dir(&checkout)
                 .env("KACHE_REAL_CARGO", &fake)
                 .env("KACHE_TEST_BINARY", KACHE_BIN.as_path())
+                .env("KACHE_SEED_NEW_TARGETS", "1")
                 .env("CARGO_HOME", e.build_cargo_home())
                 .env_remove("CARGO_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET_DIR")

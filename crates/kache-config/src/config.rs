@@ -789,9 +789,12 @@ pub struct Config {
     /// or `[cache] auto_clean_superseded_executables`.
     pub auto_clean_superseded_executables: u64,
     /// Copy another checkout's registry build units into a target directory
-    /// Cargo has not built yet, before Cargo checks freshness. On by
-    /// default. Set via `KACHE_SEED_NEW_TARGETS=0`/`=false` or `[cache]
-    /// seed_new_targets = false` to disable.
+    /// Cargo has not built yet, before Cargo checks freshness. Off by
+    /// default: a long-lived donor keeps units an older Kache built, whose
+    /// bytes are still blobs in the store but no longer what a key gives,
+    /// and every crate above such a unit keys apart. Set via
+    /// `KACHE_SEED_NEW_TARGETS=1`/`=true` or `[cache] seed_new_targets =
+    /// true` to enable.
     pub seed_new_targets: bool,
     /// Run cached build scripts with `OUT_DIR` in a shared directory named by
     /// their inputs, so a run is shared across target directories (Unix).
@@ -4046,8 +4049,9 @@ impl Config {
             .unwrap_or(true)
     }
 
-    /// Target seeding, on by default. `KACHE_SEED_NEW_TARGETS=0`/`=false`
-    /// (env wins), else `[cache] seed_new_targets`, else on.
+    /// Target seeding, off by default. `KACHE_SEED_NEW_TARGETS=0`/`=false`
+    /// turns it off and any other value on (env wins), else `[cache]
+    /// seed_new_targets`, else off.
     fn seed_new_targets_enabled_for(
         invocation: &InvocationEnv,
         file_config: &Result<FileConfig>,
@@ -4061,7 +4065,7 @@ impl Config {
             .ok()
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.seed_new_targets)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     /// Hermetic build-script runs, off by default.
