@@ -190,7 +190,8 @@ or the unit's record no longer applies, a compile that does not link also
 starts at once: rustc writes its dep-info right after macro expansion, Kache
 keys from it there, and if that key is stored it stops rustc and restores the
 entry. A predicted key that missed is re-derived from the running compile the
-same way. Every input in that closure is checked against the build's start
+same way, with a remote too: the store and the remote both missed that key
+already, so no pre-pass runs before the compile. Every input in that closure is checked against the build's start
 time. An input written during the compile leaves the result unstored, and so
 does one written so shortly before the build started that its recorded write
 time cannot tell the two apart: within the same kernel clock tick (1 to 10 ms)

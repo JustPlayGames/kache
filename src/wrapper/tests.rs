@@ -2875,6 +2875,19 @@ fn compile_before_key_needs_a_local_store() {
         !deferral_allowed(&config, &cargo_like, false, None),
         "remote configured"
     );
+    assert!(
+        deferral_allowed_after_lookup(&config, &cargo_like, None),
+        "a miss the remote answered already"
+    );
+    assert!(!deferral_allowed_after_lookup(&config, &no_dep_info, None));
+    config.readonly_store = Some(PathBuf::from("/srv/host-store"));
+    assert!(!deferral_allowed_after_lookup(&config, &cargo_like, None));
+    config.readonly_store = None;
+    config.fallback = Some("sccache".to_string());
+    assert!(!deferral_allowed_after_lookup(&config, &cargo_like, None));
+    config.fallback = None;
+    config.deferred_discovery = false;
+    assert!(!deferral_allowed_after_lookup(&config, &cargo_like, None));
 }
 
 fn test_config(cache_dir: PathBuf) -> Config {

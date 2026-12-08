@@ -5246,7 +5246,8 @@ fn run_parsed_rustc(
     // incremental lane. A re-entry keys from the closure of a compile it
     // stopped, and never compiles before its key again.
     let keyed_first = keys_first && !reentered;
-    let may_defer = deferral_allowed(config, args, false, extra_inputs);
+    // Asked only once both lookups have missed, the remote's included.
+    let may_defer = deferral_allowed_after_lookup(config, args, extra_inputs);
     // `Some(stop_on_hit)` once the miss is to compile before its key.
     let mut compile_then_key = None;
     // A predicted miss that compiles under its predicted key's flight and
@@ -8395,6 +8396,28 @@ fn deferral_allowed(
         && config.fallback.is_none()
         && config.readonly_store.is_none()
         && !keys_first
+        && extra_inputs.is_none()
+}
+
+/// [`deferral_allowed`] for a miss both lookups have answered: every store
+/// and the remote were asked for the key the unit looked up, so a remote no
+/// longer rules out compiling before the key is derived again. A guess
+/// compiles first and keys from the closure rustc emits, as it does without a
+/// remote; with one it paid a dep-info pre-pass before every such miss
+/// instead (the dev toolchain's front end, which cannot stop on a hit, made
+/// that 695 of 739 misses in an hour of one build machine's work). A key the
+/// compile's closure gives that differs from the one looked up is not asked
+/// of the remote: on a build server the pre-pass found a different key in
+/// none of 16,500 re-derivations.
+fn deferral_allowed_after_lookup(
+    config: &Config,
+    args: &RustcArgs,
+    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+) -> bool {
+    args.dep_info_path().is_some()
+        && config.deferred_discovery
+        && config.fallback.is_none()
+        && config.readonly_store.is_none()
         && extra_inputs.is_none()
 }
 

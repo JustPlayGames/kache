@@ -108,6 +108,16 @@ enum Invocation {
     CargoPrepass,
     /// Cargo's emits and JSON diagnostics reporting each artifact.
     Cargo,
+    /// [`Invocation::Cargo`] with a filesystem remote ([`remote_dir`]).
+    CargoRemote,
+}
+
+/// The filesystem remote an [`Invocation::CargoRemote`] run uses: a folder
+/// beside the store, which the test removes.
+fn remote_dir(cache_dir: &Path) -> PathBuf {
+    let mut name = cache_dir.file_name().unwrap().to_os_string();
+    name.push("-remote");
+    cache_dir.with_file_name(name)
 }
 
 /// The same unit invoked as Cargo invokes it: dep-info emitted, and JSON
@@ -182,6 +192,16 @@ fn run_kache_compiler_with(
         let mut config = std::fs::read_to_string(&config_path).unwrap();
         config.push_str("deferred_discovery = false\n");
         std::fs::write(&config_path, config).unwrap();
+    }
+    if invocation == Invocation::CargoRemote {
+        let config = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("local_only = true\n", "");
+        let remote = format!(
+            "{config}\n[cache.remote]\ntype = \"filesystem\"\npath = {}\nprefix = \"artifacts\"\n",
+            toml_path(&remote_dir(cache_dir))
+        );
+        std::fs::write(&config_path, remote).unwrap();
     }
     settle_writes(&[src.parent().expect("a source in a directory")]);
     let output = std::process::Command::new(kache_binary())
@@ -431,6 +451,88 @@ fn a_stale_record_is_re_derived_from_the_running_compile() {
     assert_eq!(checked.result, "local_hit");
     assert_eq!(checked.dep_info_runs, 1);
     assert_eq!(checked.cache_key, grown.cache_key);
+}
+
+/// With a remote, too: both lookups already missed under the predicted key,
+/// so the compile keys from its own dep-info instead of a pre-pass first,
+/// and its entry is published under the key the pre-pass gives.
+#[test]
+fn a_stale_record_with_a_remote_is_re_derived_from_the_running_compile() {
+    build_kache();
+    let (work, cache, out, src) = fixture();
+    let remote = remote_dir(cache.path());
+    let _remote = RemoveOnDrop(remote.clone());
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let (cache_dir, out_dir) = (cache.path(), out.path());
+    run_kache_rustc_with(cache_dir, out_dir, &src, true, None, Invocation::CargoRemote);
+    let cold = last_event(cache_dir);
+    assert_eq!(cold.result, "miss");
+
+    std::fs::write(
+        &src,
+        b"mod a;\nmod b;\npub fn f() -> u32 {\n    let _ = include_str!(\"data.txt\");\n    let _ = env!(\"KACHE_INT_SET\");\n    let _ = option_env!(\"KACHE_INT_UNSET\");\n    a::g() + b::h()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(work.path().join("b.rs"), b"pub fn h() -> u32 { 1 }\n").unwrap();
+    run_kache_rustc_with(cache_dir, out_dir, &src, true, None, Invocation::CargoRemote);
+    let grown = last_event(cache_dir);
+    assert_eq!(grown.result, "miss");
+    assert_eq!(
+        grown.dep_info_runs, 0,
+        "the compile re-derived the closure, remote or not"
+    );
+    assert_eq!(grown.compiler_runs, 1);
+    assert_ne!(grown.cache_key, cold.cache_key);
+    common::wait_for_daemon_publishes(cache_dir);
+    assert!(
+        remote_holds(&remote, &grown.cache_key),
+        "the entry went to the remote under its true key"
+    );
+
+    let fresh = TempDir::new().unwrap();
+    run_kache_rustc_with(
+        cache_dir,
+        fresh.path(),
+        &src,
+        false,
+        None,
+        Invocation::CargoPrepass,
+    );
+    let checked = last_event(cache_dir);
+    assert_eq!(checked.result, "local_hit");
+    assert_eq!(checked.cache_key, grown.cache_key);
+}
+
+/// Whether any object below the filesystem remote `root` names `key`.
+fn remote_holds(root: &Path, key: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.to_string_lossy().contains(key) {
+                    return true;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Removes a folder a test made outside its temporary directories.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The latest raw `kt` event. `kache report` leaves out skipped compiles.
