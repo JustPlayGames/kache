@@ -348,7 +348,8 @@ fn plain_crate_name(name: &str) -> bool {
 }
 
 
-#[cfg(test)]
+/// Linux alone has the stored form ([`stored_form`]).
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

@@ -177,11 +177,17 @@ mod tests {
             "--emit=dep-info,metadata",
         ]);
         assert!(!suits(&check), "a check writes no code");
+        // Absolute on this platform: on Windows a path without a drive is not.
+        let registry_source = if cfg!(windows) {
+            r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.0\src\lib.rs"
+        } else {
+            "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.0/src/lib.rs"
+        };
         let registry = parse(&[
             "rustc",
             "--crate-name",
             "serde",
-            "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.0/src/lib.rs",
+            registry_source,
             "--emit=dep-info,metadata,link",
         ]);
         assert!(!suits(&registry), "a crate outside the working folder keeps LLVM");
