@@ -10823,6 +10823,66 @@ async fn remote_check_rejects_unconfigured_shard_dir() {
     );
 }
 
+/// A check for a key the remote never held does not queue behind the
+/// transfers that hold every slot (a cold store's downloads): it asks for the
+/// pack alone and answers the miss while they run. A present pack still
+/// waits for its slot and downloads.
+#[tokio::test]
+async fn remote_check_answers_an_absent_key_while_every_transfer_slot_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.remote = Some(test_remote_config());
+    config.prefetch_enabled = false;
+    config.s3_concurrency = 1;
+    // A deadline far past the test's own, so that only an answer that
+    // skips the queue comes back in time.
+    config.demand_timeout_secs = 60;
+    config.remote_restore_timeout_secs = 120;
+    let present = test_cache_key("present-while-busy");
+    let absent = test_cache_key("absent-while-busy");
+    let client = test_remote_backend();
+    put_test_object(&client, &test_manifest_object_key(&present, "serde"), b"{}").await;
+    put_test_object(
+        &client,
+        &test_pack_object_key(&present, "serde"),
+        &build_entry_pack(&present, "serde"),
+    )
+    .await;
+    let daemon = Arc::new(Daemon::new(config.clone()));
+    assert!(daemon.remote_backend.set(client).is_ok());
+    let request = |key: &str| RemoteCheckRequest {
+        key: key.to_string(),
+        entry_dir: config.store_dir().join(key).to_string_lossy().into_owned(),
+        crate_name: "serde".to_string(),
+        deadline_ms: Some(60_000),
+        shard_dir: None,
+    };
+
+    let busy = daemon.s3_semaphore.acquire().await.unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        daemon.handle_remote_check(&request(&absent)),
+    )
+    .await
+    .expect("the miss is answered while the only transfer slot is busy");
+    assert!(answer.ok, "{answer:?}");
+    assert_eq!(answer.found, Some(false));
+
+    let present_request = request(&present);
+    let waiting = daemon.handle_remote_check(&present_request);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), waiting.as_mut())
+            .await
+            .is_err(),
+        "a present pack waits for a slot"
+    );
+    drop(busy);
+    let hit = waiting.await;
+    assert_eq!(hit.found, Some(true), "{hit:?}");
+    assert!(config.store_dir().join(&present).join("meta.json").exists());
+}
+
 #[tokio::test]
 async fn remote_check_import_failure_is_not_reported_as_hit() {
     // The v3 GET/extraction can succeed while local publication fails. A
@@ -14214,7 +14274,7 @@ async fn demand_queue_timeouts_do_not_suppress_recovery_after_permits_are_releas
         &pack,
     )
     .await;
-    let daemon = resilience_test_daemon(dir.path(), backend);
+    let daemon = resilience_test_daemon(dir.path(), Arc::clone(&backend));
     let capacity = daemon.s3_semaphore.available_permits();
     let occupied = daemon
         .s3_semaphore
@@ -14229,6 +14289,13 @@ async fn demand_queue_timeouts_do_not_suppress_recovery_after_permits_are_releas
     ] {
         let mut queued = check_request(dir.path(), key);
         queued.deadline_ms = Some(200);
+        // Present, so that the check waits in the queue after its probe.
+        put_test_object(
+            &backend,
+            &test_pack_object_key(&queued.key, &queued.crate_name),
+            &build_entry_pack(&queued.key, &queued.crate_name),
+        )
+        .await;
         assert_eq!(daemon.handle_remote_check(&queued).await.found, Some(false));
     }
     assert!(!daemon.remote_breaker.is_degraded());
@@ -14237,8 +14304,8 @@ async fn demand_queue_timeouts_do_not_suppress_recovery_after_permits_are_releas
             .transfer_counters
             .remote_check_roundtrips
             .load(Ordering::Relaxed),
-        0,
-        "local queue timeouts must not dispatch backend requests"
+        3,
+        "a queued check asks only whether its pack exists; its local queue timeout dispatches no GET"
     );
     drop(occupied);
     assert_eq!(daemon.s3_semaphore.available_permits(), capacity);

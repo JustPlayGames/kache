@@ -5393,6 +5393,35 @@ impl Daemon {
             return Response::found(false);
         };
 
+        // With every transfer slot moving another entry (a cold store's
+        // downloads), this check would queue behind them up to its deadline,
+        // also for a key the remote never held: most checks of a build are
+        // its misses. Ask for the entry's pack alone first, outside the
+        // transfer queue; a definitive absence is the miss at once. A present
+        // pack, or no answer, waits for its slot as before.
+        if self.s3_semaphore.available_permits() == 0 {
+            self.transfer_counters
+                .remote_check_roundtrips
+                .fetch_add(1, Ordering::Relaxed);
+            let probe = deadline
+                .run(
+                    "demand HEAD while transfers are busy",
+                    remote_cache.exists_entry(&req.key, cn),
+                )
+                .await;
+            if let Ok(false) = probe {
+                tracing::debug!(
+                    "remote HEAD 404 for {} while every transfer slot was busy — treating as miss",
+                    &req.key
+                );
+                breaker_permit.success();
+                if self.negative_keys.record_miss(&knowledge) {
+                    self.key_cache.remove(&req.key).await;
+                }
+                return Response::found(false);
+            }
+        }
+
         // Acquire semaphore for download
         let semaphore_start = Instant::now();
         let semaphore_permit = match deadline
