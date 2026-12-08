@@ -1065,13 +1065,13 @@ fn target_cleanup_defaults_and_env_precedence() {
 }
 
 #[test]
-fn target_seeding_is_off_by_default_and_obeys_env_precedence() {
+fn target_seeding_is_on_by_default_on_windows_alone_and_obeys_env_precedence() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
     let _config = set_kache_config_for_test(&config_path);
     let _missing = NamedEnvGuard::remove("KACHE_SEED_NEW_TARGETS");
-    assert!(!Config::load().unwrap().seed_new_targets);
+    assert_eq!(Config::load().unwrap().seed_new_targets, cfg!(windows));
     std::fs::write(&config_path, "[cache]\nseed_new_targets = true\n").unwrap();
     assert!(Config::load().unwrap().seed_new_targets);
     std::fs::write(&config_path, "[cache]\nseed_new_targets = false\n").unwrap();

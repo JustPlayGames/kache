@@ -790,11 +790,13 @@ pub struct Config {
     pub auto_clean_superseded_executables: u64,
     /// Copy another checkout's registry build units into a target directory
     /// Cargo has not built yet, before Cargo checks freshness. Off by
-    /// default: a long-lived donor keeps units an older Kache built, whose
-    /// bytes are still blobs in the store but no longer what a key gives,
-    /// and every crate above such a unit keys apart. Set via
-    /// `KACHE_SEED_NEW_TARGETS=1`/`=true` or `[cache] seed_new_targets =
-    /// true` to enable.
+    /// default on Linux and macOS: a long-lived donor keeps units an older
+    /// Kache built, whose bytes are still blobs in the store but no longer
+    /// what a key gives, and every crate above such a unit keys apart. On by
+    /// default on Windows, where a restore copies every file and costs a
+    /// process start per unit: a new checkout's first build took a third
+    /// less seeded from a sibling. Set via `KACHE_SEED_NEW_TARGETS=1`/`=0`
+    /// or `[cache] seed_new_targets` to choose.
     pub seed_new_targets: bool,
     /// Run cached build scripts with `OUT_DIR` in a shared directory named by
     /// their inputs, so a run is shared across target directories (Unix).
@@ -4049,9 +4051,10 @@ impl Config {
             .unwrap_or(true)
     }
 
-    /// Target seeding, off by default. `KACHE_SEED_NEW_TARGETS=0`/`=false`
+    /// Target seeding, on by default on Windows alone
+    /// ([`SEED_NEW_TARGETS_BY_DEFAULT`]). `KACHE_SEED_NEW_TARGETS=0`/`=false`
     /// turns it off and any other value on (env wins), else `[cache]
-    /// seed_new_targets`, else off.
+    /// seed_new_targets`, else the default.
     fn seed_new_targets_enabled_for(
         invocation: &InvocationEnv,
         file_config: &Result<FileConfig>,
@@ -4065,7 +4068,7 @@ impl Config {
             .ok()
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.seed_new_targets)
-            .unwrap_or(false)
+            .unwrap_or(SEED_NEW_TARGETS_BY_DEFAULT)
     }
 
     /// Hermetic build-script runs, off by default.
@@ -5010,6 +5013,14 @@ impl KeepIncremental {
 /// The upstream's default branch, as `git clone` records it: what
 /// `[cache] shared_ref` names when nothing sets it.
 pub const DEFAULT_SHARED_REF: &str = "origin/HEAD";
+
+/// Whether a new target directory is seeded when nothing chooses
+/// ([`Config::seed_new_targets`]): on Windows, where a restore copies every
+/// file and starts a process per unit, a new checkout's first build of a
+/// large workspace library took 111 s seeded from a sibling against 175 s
+/// through the cache (four alternating runs, 64 threads); elsewhere a unit
+/// restores at about 100 a second and seeding's stale units cost more.
+pub const SEED_NEW_TARGETS_BY_DEFAULT: bool = cfg!(windows);
 
 /// `[cache] shared_ref` as configured: the default when unset, none for an
 /// empty value or an off word, and none for a value Git would read as an
