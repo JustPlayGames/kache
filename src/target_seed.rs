@@ -54,6 +54,12 @@
 //!   checkout path with `\` separators also counts when written with `/`,
 //!   as CMake writes it on Windows, or with each `\` doubled, and its drive
 //!   letter matches in either case.
+//! - Only units whose artifacts are blobs of entries the running kache
+//!   stored or hit are copied ([`reach`]): a long-lived donor's units an
+//!   older kache built can be stored blobs whose bytes the running kache's
+//!   keys no longer give, and every crate built on one would key apart.
+//!   Right after an update no donor's units qualify, and the target is
+//!   filled through the cache.
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
@@ -67,6 +73,7 @@
 
 mod named;
 mod placement;
+pub(crate) mod reach;
 mod relocation;
 mod workspace;
 
@@ -1129,11 +1136,11 @@ fn recorded_for_units(
 /// such an inode with every target that restores or seeds it, and each one
 /// moves its change time, so only this second check lasts on a busy store.
 ///
-/// A file that is such a blob is `Some`, with the stamp it was checked at
-/// and its hash when the memo lacks that pair ([`Learned`]): for a file its
-/// row vouched for through the blob's inode, and for one read once its
-/// stamp had settled ([`kache_store::file_hash::stamp_is_settled`]) before
-/// the read. A row for the very stamp is the memo's already.
+/// A file that is such a blob is `Some`, with the blob's hash and, when the
+/// memo lacks that pair ([`Learned`]), the stamp it was checked at: for a
+/// file its row vouched for through the blob's inode, and for one read once
+/// its stamp had settled ([`kache_store::file_hash::stamp_is_settled`])
+/// before the read. A row for the very stamp is the memo's already.
 /// The store's memo held no row for the stamp of most files a seeding read:
 /// a donor seeded itself had rows only where its own donor had, and every
 /// later seeding from it read those files again (4,901 of 8,585 artifacts,
@@ -1143,7 +1150,7 @@ fn is_stored_blob(
     file: &Path,
     recorded: &RecordedHashes,
     store: &Path,
-) -> Option<Option<(kache_store::file_hash::FileFingerprint, String)>> {
+) -> Option<(String, Option<kache_store::file_hash::FileFingerprint>)> {
     use kache_store::file_hash::{FileFingerprint, stamp_clock_ns, stamp_is_settled};
     let observed_ns = stamp_clock_ns();
     let metadata = std::fs::metadata(file).ok()?;
@@ -1151,17 +1158,18 @@ fn is_stored_blob(
     if let Some((stamp, hash)) = recorded.get(&now.path) {
         let blob = kache_store::blob_path_in_store_dir(store, hash);
         if *stamp == now {
-            return blob.is_file().then_some(None);
+            return blob.is_file().then(|| (hash.clone(), None));
         }
         if is_blob_inode(&metadata, &blob) {
-            return Some(Some((now, hash.clone())));
+            return Some((hash.clone(), Some(now)));
         }
     }
     let hash = kache_store::file_hash::hash_file(file).ok()?;
     if !kache_store::blob_path_in_store_dir(store, &hash).is_file() {
         return None;
     }
-    Some(stamp_is_settled(&now, observed_ns).then_some((now, hash)))
+    let settled = stamp_is_settled(&now, observed_ns).then_some(now);
+    Some((hash, settled))
 }
 
 /// Whether `metadata` is of the inode at `blob`, and nobody may write it.
@@ -1184,14 +1192,29 @@ fn is_blob_inode(_: &std::fs::Metadata, _: &Path) -> bool {
     false
 }
 
+/// Whether a donor unit's artifacts may be copied ([`artifacts_stored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Artifacts {
+    /// Each is a blob of an entry the running kache stored or hit.
+    Reached,
+    /// One is a stored blob, but of no entry the running kache stored or
+    /// hit since its epoch ([`reach`]): an older kache's bytes.
+    Unreached,
+    /// One is no stored blob, or the deadline passed.
+    Unstored,
+}
+
 /// Whether every artifact of the unit, what a dependent's `--extern` reads,
-/// is byte for byte a blob in this cache. A dependent's key hashes those
-/// bytes, and another kache or a build without kache writes different ones
-/// for the same Cargo unit; such a unit is left for Cargo to build through
-/// the cache. A file the store vouches for ([`is_stored_blob`]) is not read
-/// again: under load, reading every donor rlib back (0.7-1.2 GB a seeding)
-/// left hundreds of units past the deadline. The hashes found go to
-/// `learned`.
+/// is byte for byte a blob in this cache, and one of an entry the running
+/// kache stored or hit (`reached`). A dependent's key hashes those bytes,
+/// and another kache or a build without kache writes different ones for
+/// the same Cargo unit; such a unit is left for Cargo to build through the
+/// cache. A unit without artifacts (a build script's compile or run) gives
+/// its dependents no bytes of a compile kache shapes, so only its other
+/// checks hold it. A file the store vouches for ([`is_stored_blob`]) is not
+/// read again: under load, reading every donor rlib back (0.7-1.2 GB a
+/// seeding) left hundreds of units past the deadline. The hashes found go
+/// to `learned`.
 #[allow(clippy::too_many_arguments)]
 fn artifacts_stored(
     from: &Path,
@@ -1200,28 +1223,32 @@ fn artifacts_stored(
     deps: &HashMap<String, Vec<PathBuf>>,
     cache_dir: &Path,
     recorded: &RecordedHashes,
+    reached: &reach::Reached,
     learned: &Learned,
     deadline: Instant,
-) -> bool {
+) -> Artifacts {
     let Some(files) = unit_artifacts(from, layout, unit, deps, deadline) else {
-        return false;
+        return Artifacts::Unstored;
     };
     let store = cache_dir.join("store");
-    files.into_iter().all(|file| {
+    for file in files {
         if Instant::now() >= deadline {
-            return false;
+            return Artifacts::Unstored;
         }
-        let Some(memo) = is_stored_blob(&file, recorded, &store) else {
-            return false;
+        let Some((hash, stamp)) = is_stored_blob(&file, recorded, &store) else {
+            return Artifacts::Unstored;
         };
-        if let Some(memo) = memo {
+        if !reached.holds(&hash) {
+            return Artifacts::Unreached;
+        }
+        if let Some(stamp) = stamp {
             learned
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(file, memo);
+                .insert(file, (stamp, hash));
         }
-        true
-    })
+    }
+    Artifacts::Reached
 }
 
 /// Copy one unit from the donor profile `from` into `staging`, to be placed
@@ -2277,6 +2304,10 @@ pub(crate) struct Seeded {
     /// What the donor the checkout's other targets were seeded from did
     /// for this seeding ([`sibling_donors`]).
     pub(crate) sibling: SiblingDonor,
+    /// The donor's units left out because an artifact is the blob of no
+    /// entry the running kache stored or hit ([`reach`]); with nothing
+    /// copied, the most any donor tried had.
+    pub(crate) unreached: usize,
 }
 
 /// The file in a seeded profile naming the donor it was seeded from: its
@@ -2401,8 +2432,8 @@ fn seed_lane(directory: &Path) -> &str {
 /// Copy the registry units `target` needs from the first donor, most recent
 /// first, built by the `rustc -vV` in `rustc_version` that has any. A link
 /// to a hermetic run is linked again only into `cache_dir`. Stops at
-/// `deadline`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// `deadline`. Every stored blob counts as one the running kache reached.
+#[cfg(test)]
 pub(crate) fn seed(
     target: &NewTarget,
     rustc_version: &str,
@@ -2416,6 +2447,7 @@ pub(crate) fn seed(
         donors,
         cache_dir,
         &no_recorded_hashes,
+        &reach::Reached::every(),
         SeedDeadline::fixed(deadline),
         false,
         WorkspaceUnits::Checked,
@@ -2425,14 +2457,17 @@ pub(crate) fn seed(
 /// [`seed`], and for a build that only checks (`check_lane`), only the units
 /// a check of the donor's workspace used ([`UnitGraph::check_demand`]). Without such a
 /// record in the donor, every unit, as [`seed`]. `recorded` reads the
-/// store's memo rows for the donor's artifacts ([`artifacts_stored`]).
+/// store's memo rows for the donor's artifacts, and only units whose
+/// artifacts are blobs in `reached` are copied ([`artifacts_stored`]).
 /// `workspace_units` is the build's choice ([`workspace_units_for`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seed_for_lane(
     target: &NewTarget,
     rustc_version: &str,
     donors: &[Donor],
     cache_dir: &Path,
     recorded: RecordedLookup,
+    reached: &reach::Reached,
     deadline: SeedDeadline,
     check_lane: bool,
     workspace_units: WorkspaceUnits,
@@ -2472,6 +2507,7 @@ pub(crate) fn seed_for_lane(
     let checked = mode == WorkspaceUnits::Checked;
     let sticky = sibling_donors(target, donors);
     let mut sticky_tried = false;
+    let mut most_unreached = 0;
     for (tried, (donor, layout, read_for_rank)) in ranked_donors(
         target,
         rustc_version,
@@ -2580,6 +2616,7 @@ pub(crate) fn seed_for_lane(
         let progress = Progress::new(deadline);
         let next = AtomicUsize::new(0);
         let copied = AtomicUsize::new(0);
+        let unreached = AtomicUsize::new(0);
         let files = FileCounts {
             umask: creation_mask(),
             ..FileCounts::default()
@@ -2593,6 +2630,7 @@ pub(crate) fn seed_for_lane(
                     &units, &next, &copied, &from, &to, &deps, &files, &recorded, &needles, &cross,
                 );
                 let rebase = &rebase;
+                let unreached = &unreached;
                 let progress = &progress;
                 let target_needles = &target_needles;
                 let workspace = &workspace;
@@ -2625,18 +2663,26 @@ pub(crate) fn seed_for_lane(
                             || (build_dir
                                 && (names_the_donor(from, layout, unit, record_needles)
                                     || out_dir_names_the_donor(from, layout, unit, needles, limit)))
-                            || !artifacts_stored(
-                                from,
-                                layout,
-                                unit,
-                                deps,
-                                cache_dir,
-                                recorded,
-                                &files.learned,
-                                limit,
-                            )
                         {
                             continue;
+                        }
+                        match artifacts_stored(
+                            from,
+                            layout,
+                            unit,
+                            deps,
+                            cache_dir,
+                            recorded,
+                            reached,
+                            &files.learned,
+                            limit,
+                        ) {
+                            Artifacts::Reached => {}
+                            Artifacts::Unreached => {
+                                unreached.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Artifacts::Unstored => continue,
                         }
                         // A workspace unit from another checkout goes only
                         // once its sources are this checkout's bytes.
@@ -2717,6 +2763,8 @@ pub(crate) fn seed_for_lane(
             }
         });
         let copied = copied.into_inner();
+        let unreached = unreached.into_inner();
+        most_unreached = most_unreached.max(unreached);
         if copied > 0 {
             record_donor(&to, donor, same_checkout);
             let sibling = if same_checkout {
@@ -2738,10 +2786,14 @@ pub(crate) fn seed_for_lane(
                 linked: files.linked.into_inner(),
                 placed: files.placed.into_inner().unwrap_or_default(),
                 sibling,
+                unreached,
             };
         }
     }
-    Seeded::default()
+    Seeded {
+        unreached: most_unreached,
+        ..Seeded::default()
+    }
 }
 
 /// The launcher pins of one seeding, a lock a pinned path ([`pin_launcher`]).
@@ -5153,6 +5205,88 @@ source = "git+https://example.com/gitdep#abc"
         }
     }
 
+    /// A long-lived donor holds units an older kache built: their bytes are
+    /// still blobs in the store, but of entries the running kache never
+    /// stored or hit, and every crate built on such a unit would key apart.
+    /// Only the unit whose entry was stored or hit since this engine's
+    /// daemons began serving the cache is seeded, read through the index
+    /// and the epoch file; with the file naming another engine, none is.
+    #[test]
+    fn a_unit_only_an_older_kache_stored_or_hit_is_not_seeded() {
+        const FRESH: &str = "00112233445566ff";
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let store =
+            crate::store::Store::open(&crate::test_support::test_config(cache.clone())).unwrap();
+        let donor = donor(dir.path(), "a", Layout::PerUnit);
+        let profile = donor.target_dir.join(PROFILE);
+        let rlib = |package: &str, hash: &str| {
+            profile
+                .join("build")
+                .join(package)
+                .join(hash)
+                .join("out/lib.rlib")
+        };
+        write(&rlib("dep", HASH), "rlib an older kache built");
+        write(
+            &profile
+                .join("build/gitdep")
+                .join(FRESH)
+                .join("fingerprint/lib"),
+            "fingerprint",
+        );
+        write(&rlib("gitdep", FRESH), "rlib this kache built");
+        for (key, bytes) in [
+            ("older", "rlib an older kache built"),
+            ("this", "rlib this kache built"),
+        ] {
+            let output = dir.path().join(key);
+            write(&output, bytes);
+            store
+                .put(
+                    key,
+                    key,
+                    &["lib".to_string()],
+                    &[],
+                    "x86_64-unknown-linux-gnu",
+                    "dev",
+                    &[(output, "lib.rlib".to_string())],
+                    "",
+                    "",
+                )
+                .unwrap();
+        }
+        store.set_last_accessed_for_test("older", "-2 hours");
+        let identity = reach::engine_identity().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        reach::note_start_at(&cache, identity, now - 3600, reach::Starter::Daemon).unwrap();
+        let seed_into = |name: &str| {
+            seed_for_lane(
+                &checkout(dir.path(), name),
+                VERSION,
+                std::slice::from_ref(&donor),
+                &cache,
+                &no_recorded_hashes,
+                &reach::Reached::of(&store, &cache),
+                SeedDeadline::fixed(later()),
+                false,
+                WorkspaceUnits::Checked,
+            )
+        };
+        let seeded = seed_into("b");
+        assert_eq!((seeded.units, seeded.unreached), (1, 1));
+        let to = dir.path().join("b/target").join(PROFILE).join("build");
+        assert!(to.join("gitdep").join(FRESH).join("out/lib.rlib").is_file());
+        assert!(!to.join("dep").join(HASH).exists());
+        // A daemon of another engine started since: nothing is this one's.
+        std::fs::write(cache.join(reach::EPOCH_FILE), format!("another {now} daemon\n")).unwrap();
+        let seeded = seed_into("c");
+        assert_eq!((seeded.units, seeded.unreached), (0, 2));
+    }
+
     /// A donor artifact whose memo row holds for its whole current stamp, or
     /// that is a read-only link to the blob its row names, is taken as that
     /// blob without being read; anything else reads it. The donor's bytes
@@ -5183,9 +5317,10 @@ source = "git+https://example.com/gitdep#abc"
                     &deps,
                     &cache,
                     &recorded,
+                    &reach::Reached::every(),
                     &Learned::default(),
                     later(),
-                )
+                ) == Artifacts::Reached
             };
             assert!(stored_at(stamp.clone(), &stored), "{layout:?}");
             let unstored = blake3::hash(b"other").to_hex().to_string();
@@ -5277,26 +5412,35 @@ source = "git+https://example.com/gitdep#abc"
             let deps = deps_by_hash(&profile.join("deps"));
             let cache = cache_storing(&dir.path().join("cache"), &["rlib"]);
             let unit = unit("dep", HASH);
-            assert!(artifacts_stored(
-                &profile,
-                layout,
-                &unit,
-                &deps,
-                &cache,
-                &RecordedHashes::new(),
-                &Learned::default(),
-                later()
-            ));
-            assert!(!artifacts_stored(
-                &profile,
-                layout,
-                &unit,
-                &deps,
-                &cache,
-                &RecordedHashes::new(),
-                &Learned::default(),
-                Instant::now(),
-            ));
+            let every = reach::Reached::every();
+            assert_eq!(
+                artifacts_stored(
+                    &profile,
+                    layout,
+                    &unit,
+                    &deps,
+                    &cache,
+                    &RecordedHashes::new(),
+                    &every,
+                    &Learned::default(),
+                    later()
+                ),
+                Artifacts::Reached
+            );
+            assert_eq!(
+                artifacts_stored(
+                    &profile,
+                    layout,
+                    &unit,
+                    &deps,
+                    &cache,
+                    &RecordedHashes::new(),
+                    &every,
+                    &Learned::default(),
+                    Instant::now(),
+                ),
+                Artifacts::Unstored
+            );
         }
     }
 
@@ -7380,6 +7524,7 @@ source = "git+https://example.com/gitdep#abc"
             std::slice::from_ref(&donor),
             &stored,
             &no_recorded_hashes,
+            &reach::Reached::every(),
             SeedDeadline::fixed(later()),
             true,
             WorkspaceUnits::Checked,
@@ -7446,6 +7591,7 @@ source = "git+https://example.com/gitdep#abc"
                 std::slice::from_ref(&donor),
                 &stored,
                 &no_recorded_hashes,
+                &reach::Reached::every(),
                 SeedDeadline::fixed(later()),
                 false,
                 WorkspaceUnits::Checked,
@@ -7481,6 +7627,7 @@ source = "git+https://example.com/gitdep#abc"
                 std::slice::from_ref(&donor),
                 no_runs().path(),
                 &no_recorded_hashes,
+                &reach::Reached::every(),
                 deadline,
                 false,
                 WorkspaceUnits::Checked,
@@ -7549,6 +7696,7 @@ source = "git+https://example.com/gitdep#abc"
                 &donors,
                 &stored,
                 &no_recorded_hashes,
+                &reach::Reached::every(),
                 SeedDeadline::fixed(later()),
                 true,
                 WorkspaceUnits::Checked,
@@ -7568,6 +7716,7 @@ source = "git+https://example.com/gitdep#abc"
                 &donors,
                 &stored,
                 &no_recorded_hashes,
+                &reach::Reached::every(),
                 SeedDeadline::fixed(later()),
                 false,
                 WorkspaceUnits::Checked,
@@ -7660,6 +7809,7 @@ source = "git+https://example.com/gitdep#abc"
                 std::slice::from_ref(&checks),
                 &stored,
                 &no_recorded_hashes,
+                &reach::Reached::every(),
                 deadline,
                 true,
                 WorkspaceUnits::Checked,

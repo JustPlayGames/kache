@@ -5877,7 +5877,8 @@ fn the_target_info_probe_seeds_a_new_checkout() {
 /// `KACHE_SEED_WORKSPACE_UNITS` is the build's: a daemon that runs the
 /// target-info probe for the build seeds by the build's value, not by its
 /// own environment, which the build never reaches. Here the daemon has none
-/// (every donor gives path units) and the build asks for none.
+/// (every donor gives path units) and the build asks for none. The build
+/// starts once the daemon's epoch has, so what it stores may be seeded.
 #[test]
 fn a_build_that_asks_for_no_workspace_units_gets_none_from_a_running_daemon() {
     let e = env();
@@ -5886,6 +5887,7 @@ fn a_build_that_asks_for_no_workspace_units_gets_none_from_a_running_daemon() {
         .args(["daemon", "start"])
         .assert()
         .success();
+    wait_for_engine_epoch(&e.cache);
     let root = TempDir::new().unwrap();
     let checkout = root.path().join("checkout");
     std::fs::create_dir_all(checkout.join("src")).unwrap();
@@ -5972,10 +5974,14 @@ fn a_build_that_asks_for_no_workspace_units_gets_none_from_a_running_daemon() {
 /// A target that seeding filled is a donor too. Cargo then finds every unit
 /// fresh and compiles nothing, so no compile records the target; once its
 /// own donor was gone, the next new target found none (a clippy of 125 s
-/// against 21 s, 2026-11-05).
+/// against 21 s, 2026-11-05). The daemon serves the cache before the build,
+/// as on a machine: what a build stores counts for seeding from the second
+/// after the daemon's start.
 #[test]
 fn a_target_seeding_filled_seeds_the_next_new_target() {
     let e = env();
+    e.cmd().args(["daemon", "start"]).assert().success();
+    wait_for_engine_epoch(&e.cache);
     let root = TempDir::new().unwrap();
     let checkout = root.path().join("checkout");
     std::fs::create_dir_all(checkout.join("src")).unwrap();
@@ -6028,6 +6034,27 @@ fn a_target_seeding_filled_seeds_the_next_new_target() {
         app,
         "the seeded target is the donor left"
     );
+}
+
+/// Wait until a daemon has noted its engine's epoch in `cache` and that
+/// second has begun: stores and hits count for seeding from then on.
+fn wait_for_engine_epoch(cache: &Path) {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let epoch = std::fs::read_to_string(cache.join("engine-epoch"))
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if epoch.is_some_and(|epoch| now >= epoch) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the daemon noted no engine epoch");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

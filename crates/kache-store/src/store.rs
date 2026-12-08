@@ -4581,6 +4581,23 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             })
     }
 
+    /// The blobs of the committed entries stored or hit in the second
+    /// `since` (unix seconds) or later: a hit stamps `last_accessed`, and a
+    /// stored entry starts with it, in whole seconds.
+    pub fn blobs_accessed_since(&self, since: i64) -> Result<std::collections::HashSet<String>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT DISTINCT entry_blobs.hash FROM entries
+             JOIN entry_blobs ON entry_blobs.cache_key = entries.cache_key
+             WHERE entries.committed = 1
+               AND entries.last_accessed >= datetime(?1, 'unixepoch')",
+        )?;
+        let hashes = statement
+            .query_map(params![since], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(hashes)
+    }
+
     /// Associate a stable file with its already-known content hash, avoiding a
     /// redundant read when it becomes a compiler input. Call this only after
     /// every store-side operation that may change the file's fingerprint and

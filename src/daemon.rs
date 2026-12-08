@@ -8560,6 +8560,9 @@ async fn server_main(
     ));
 
     tracing::info!("daemon listening on {}", socket_path.display());
+    // From now on this engine serves the cache: what it stores or hits may
+    // be seeded into new targets ([`crate::target_seed::reach`]).
+    crate::target_seed::reach::note_daemon_start(&config.cache_dir);
 
     // Exclude cache dir from Time Machine / Spotlight (once, not per-crate).
     #[cfg(target_os = "macos")]
@@ -11486,12 +11489,15 @@ pub(crate) fn seed_new_target(
             rustc: root.rustc,
         })
         .collect();
+    // Only units whose bytes this engine's keys give ([`reach`]).
+    let reached = crate::target_seed::reach::Reached::of(&store, &config.cache_dir);
     let seeded = crate::target_seed::seed_for_lane(
         target,
         rustc_version,
         &donors,
         &config.cache_dir,
         &|paths| store.recorded_file_hashes(paths),
+        &reached,
         deadline,
         check_lane,
         workspace_units,
@@ -11524,9 +11530,27 @@ pub(crate) fn seed_new_target(
         if seeded.left > 0 {
             line.push_str(&format!(", {} left at the deadline", seeded.left));
         }
+        if seeded.unreached > 0 {
+            line.push_str(&format!(
+                ", {} another kache built left out",
+                seeded.unreached
+            ));
+        }
         if seeded.sibling != crate::target_seed::SiblingDonor::None {
             line.push_str(&format!(", checkout's donor {}", seeded.sibling.word()));
         }
+        tracing::info!("{line}");
+        if let Some(env) = note {
+            crate::target_seed::note_in_log_for(env, &line);
+        }
+    } else if seeded.unreached > 0 {
+        let line = format!(
+            "not seeding {}: the {} units its donor could give were built by another kache \
+             ({} blobs this one stored or hit)",
+            target.target_dir.display(),
+            seeded.unreached,
+            reached.len()
+        );
         tracing::info!("{line}");
         if let Some(env) = note {
             crate::target_seed::note_in_log_for(env, &line);
