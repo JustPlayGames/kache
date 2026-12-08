@@ -2027,7 +2027,12 @@ fn run_compiler_invocation_inner(
                     && config.keep_incremental != config::KeepIncremental::Off,
                 |parsed| wrapper::seed_cache_dir(&config, parsed),
             );
-            let args = stored_form.as_deref().unwrap_or(args);
+            // A release rustc takes the form's remap only with bootstrap:
+            // the whole invocation runs with it, and its key folds it.
+            if stored_form.as_ref().is_some_and(|formed| formed.bootstrap) {
+                env.set("RUSTC_BOOTSTRAP", "1");
+            }
+            let args = stored_form.as_ref().map_or(args, |formed| formed.args.as_slice());
             // Started here so the trace also covers the OUT_DIR alias check.
             let trace = phase_trace::start_for("rustc", args, &env);
             package_dirs::respell_for(&mut env);

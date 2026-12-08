@@ -6,11 +6,14 @@
 //! nobody on the machine had edited against the receiver's libraries had
 //! none: a fresh checkout's first edit of a large crate cost two to three
 //! times its next one. Here the compile that stores a workspace unit makes
-//! the graph as well. On Linux, with a compiler that takes rustc's cwd remap
-//! as it is, such a unit compiles for the store as the kept lane compiles it
-//! (relative paths, the cwd remapped, Kache's own remaps left out) with
-//! incremental state from empty, and the graph goes to the seed pool
-//! ([`seed_pool`]) when the machine edits that crate.
+//! the graph as well. On Linux and Windows, with a compiler that takes rustc's
+//! cwd remap as it is, such a unit compiles for the store as the kept lane
+//! compiles it (relative paths, the cwd remapped, Kache's own remaps left
+//! out) with incremental state from empty, and the graph goes to the seed
+//! pool ([`seed_pool`]) when the machine edits that crate. A release rustc
+//! takes the remap only with `RUSTC_BOOTSTRAP`: where the caller allows it
+//! ([`BOOTSTRAP_ENV`]), the unit gets it as the kept lane's compiles do, with
+//! every unstable feature refused (`-Zallow-features=`).
 //!
 //! Which form a unit compiles in follows from its arguments alone: the cwd
 //! remap [`args_for`] adds before anything reads them, and
@@ -51,21 +54,45 @@ const MAKING: &str = "stored-graphs";
 /// A graph left there longer than this was a compile's that never finished.
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 3600);
 
+/// Lets a unit take the stored form on a rustc that takes the cwd remap
+/// only with bootstrap (a release toolchain): `1` (or `true`, `yes`, `on`).
+/// The unit's whole invocation then runs with `RUSTC_BOOTSTRAP=1`, which its
+/// key folds, and with `-Zallow-features=`, so a source that names a
+/// `#![feature]` fails as it fails without it. Off by default: a source
+/// that reads `RUSTC_BOOTSTRAP` itself (`env!`, `option_env!`) would read it
+/// set, so the caller vouches that none of its own does. Only a compile for
+/// the host (no `--target`): the graphs serve the edit loop, and a cross
+/// build's checks would pay the form for none.
+pub(crate) const BOOTSTRAP_ENV: &str = "KACHE_STORED_FORM_BOOTSTRAP";
+
+/// Whether the platform takes the stored form: where the kept lane's cwd
+/// remap is a path every checkout shares and the form was measured.
+const PLATFORM: bool = cfg!(any(target_os = "linux", windows));
+
+/// A unit's arguments in the stored form ([`args_for`]).
+#[derive(Debug)]
+pub(crate) struct Formed {
+    pub(crate) args: Vec<String>,
+    /// The invocation must run with `RUSTC_BOOTSTRAP=1`: its compiler takes
+    /// the remap only so.
+    pub(crate) bootstrap: bool,
+}
+
 /// Cargo's arguments `args` with rustc's cwd remap added, when the unit
 /// compiles in the stored form: a workspace unit (Cargo asked for
 /// incremental state) of a compiler that takes part in seeding, whose paths
-/// the kept lane can make relative, compiled on Linux by a compiler that
-/// takes the remap without bootstrap; a test or binary only while the
-/// machine edits its crate ([`wanted`] in the store `cache_dir` names).
-/// `seeding` is `[cache] seed_incremental`. None leaves the arguments as
-/// they are.
+/// the kept lane can make relative, compiled on Linux or Windows by a
+/// compiler that takes the remap without bootstrap, or with it where
+/// [`BOOTSTRAP_ENV`] allows; a test or binary only while the machine edits
+/// its crate ([`wanted`] in the store `cache_dir` names). `seeding` is
+/// `[cache] seed_incremental`. None leaves the arguments as they are.
 pub(crate) fn args_for(
     args: &[String],
     env: &InvocationEnv,
     seeding: bool,
     cache_dir: impl FnOnce(&RustcArgs) -> PathBuf,
-) -> Option<Vec<String>> {
-    if !cfg!(target_os = "linux") || !seeding || !may_ask_for_incremental(args) {
+) -> Option<Formed> {
+    if !PLATFORM || !seeding || !may_ask_for_incremental(args) {
         return None;
     }
     let parsed = RustcArgs::parse_for(args, env).ok()?;
@@ -96,16 +123,33 @@ pub(crate) fn args_for(
     if !worktree_seed::compiler_supports_automatic_seed(&version) {
         return None;
     }
-    let bootstrap = env.var_os("RUSTC_BOOTSTRAP");
-    crate::cache_key::rustc_accepts_cwd_remap_for(
-        compiler,
-        parsed.crate_name.as_deref()?,
-        worktree_seed::REMAP_PREFIX,
-        bootstrap.as_deref(),
-        false,
-        env,
-    )?
-    .then_some(with)
+    let crate_name = parsed.crate_name.as_deref()?;
+    let caller_bootstrap = env.var_os("RUSTC_BOOTSTRAP");
+    let accepts = |bootstrap: Option<&std::ffi::OsStr>, restrict: bool| {
+        crate::cache_key::rustc_accepts_cwd_remap_for(
+            compiler,
+            crate_name,
+            worktree_seed::REMAP_PREFIX,
+            bootstrap,
+            restrict,
+            env,
+        )
+    };
+    let bootstrap = form_bootstrap(
+        accepts(caller_bootstrap.as_deref(), false)?,
+        caller_bootstrap.is_none()
+            && parsed.unstable_flags.is_empty()
+            && parsed.target.is_none()
+            && allowed(env.var(BOOTSTRAP_ENV).ok().as_deref()),
+        || accepts(Some(std::ffi::OsStr::new("1")), true),
+    )?;
+    if bootstrap {
+        with.push("-Zallow-features=".into());
+    }
+    Some(Formed {
+        args: with,
+        bootstrap,
+    })
 }
 
 /// Whether Cargo's arguments `args` may ask for incremental state, before
@@ -116,6 +160,35 @@ pub(crate) fn args_for(
 fn may_ask_for_incremental(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg.contains("incremental=") || arg.starts_with('@'))
+}
+
+/// Whether a unit takes the stored form with bootstrap (`Some(true)`),
+/// without (`Some(false)`), or not at all: its compiler took the remap as
+/// the caller runs it (`plain`), else, where bootstrap may be given (no
+/// caller's own bootstrap or unstable flag, and [`BOOTSTRAP_ENV`] on), it
+/// takes it with bootstrap and every feature refused.
+fn form_bootstrap(
+    plain: bool,
+    may_bootstrap: bool,
+    with_bootstrap: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if plain {
+        Some(false)
+    } else if may_bootstrap && with_bootstrap() == Some(true) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Whether a [`BOOTSTRAP_ENV`] value turns it on.
+fn allowed(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Whether a unit whose arguments with the remap are `formed` compiles in
@@ -136,7 +209,7 @@ fn remap_flag() -> String {
 /// from them in their checkout. A compile Kache retargets to a folder of
 /// its own (`KACHE_VERIFY`) stays in the form.
 pub(crate) fn stored_form(args: &RustcArgs) -> bool {
-    cfg!(target_os = "linux") && formed_args(args, &args.all_args, Path::new("graph")).is_some()
+    PLATFORM && formed_args(args, &args.all_args, Path::new("graph")).is_some()
 }
 
 /// The arguments a compile of `args` (`all_args`, perhaps retargeted) for
@@ -212,7 +285,7 @@ impl StoredGraph {
     /// The graph of a compile of `args` with `all_args` for the store, when
     /// it is in the stored form ([`stored_form`]).
     pub(crate) fn for_compile(args: &RustcArgs, all_args: &[String]) -> Option<Self> {
-        if !cfg!(target_os = "linux") {
+        if !PLATFORM {
             return None;
         }
         let profile = args
@@ -355,8 +428,7 @@ fn plain_crate_name(name: &str) -> bool {
 }
 
 
-/// Linux alone has the stored form ([`stored_form`]).
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -411,6 +483,12 @@ mod tests {
         assert!(!takes_form(&unit("app", &binary, true), edited));
         assert!(takes_form(&unit("other", &check, true), edited));
         assert!(!takes_form(&unit("mid", &library, true), edited));
+        // A release rustc's form, every feature refused, is the stored form too.
+        let mut released = vec!["/toolchain/bin/rustc".to_string()];
+        released.extend(unit("mid", &check, true).all_args);
+        released.push("-Zallow-features=".into());
+        let released = RustcArgs::parse_for(&released, &env).unwrap();
+        assert!(stored_form(&released) && !stays_local(&released));
     }
 
     /// A unit whose arguments Cargo put in a response file may still ask for
@@ -421,5 +499,27 @@ mod tests {
         assert!(may_ask_for_incremental(&args(&["rustc", "-C", "incremental=C:\\t\\debug\\incremental"])));
         assert!(may_ask_for_incremental(&args(&["rustc", "@C:\\t\\rustc-args.txt"])));
         assert!(!may_ask_for_incremental(&args(&["rustc", "--crate-name", "dep", "src/lib.rs"])));
+    }
+
+    /// A compiler that takes the remap as the caller runs it never gets
+    /// bootstrap; one that takes it only with bootstrap gets it where the
+    /// caller allows it and the compiler then takes it, else no stored form.
+    #[test]
+    fn a_release_rustc_takes_the_form_only_where_bootstrap_is_allowed() {
+        let never = || -> Option<bool> { panic!("a compiler that took the remap is not asked again") };
+        assert_eq!(form_bootstrap(true, true, never), Some(false));
+        assert_eq!(form_bootstrap(true, false, never), Some(false));
+        assert_eq!(form_bootstrap(false, true, || Some(true)), Some(true));
+        assert_eq!(form_bootstrap(false, true, || Some(false)), None);
+        assert_eq!(form_bootstrap(false, true, || None), None);
+        let unasked = || -> Option<bool> { panic!("bootstrap that may not be given is not probed") };
+        assert_eq!(form_bootstrap(false, false, unasked), None);
+        for on in ["1", "true", " YES ", "on"] {
+            assert!(allowed(Some(on)), "{on}");
+        }
+        for off in ["", "0", "false", "no", "off", "2"] {
+            assert!(!allowed(Some(off)), "{off}");
+        }
+        assert!(!allowed(None));
     }
 }

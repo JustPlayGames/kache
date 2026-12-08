@@ -1152,9 +1152,23 @@ fn a_graph_made_against_another_library_is_imported_and_told_apart() {
 /// keyed alike in every checkout, and its first edit starts from that graph
 /// in the seed pool instead of compiling the crate whole. Before anyone
 /// edits the crate, a stored compile keeps no graph.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_fresh_checkouts_first_edit_starts_from_the_graph_a_stored_compile_made() {
+    // rustc takes its cwd remap without a nightly compiler.
+    first_edit_from_a_stored_graph(("RUSTC_BOOTSTRAP", "1"));
+}
+
+/// The same on a release rustc with no bootstrap of the caller's: Kache
+/// gives the stored form bootstrap itself, where the caller allows it.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_release_rustcs_first_edit_starts_from_the_graph_a_stored_compile_made() {
+    first_edit_from_a_stored_graph(("KACHE_STORED_FORM_BOOTSTRAP", "1"));
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn first_edit_from_a_stored_graph(form_env: (&str, &str)) {
     if git_missing() {
         return;
     }
@@ -1178,8 +1192,8 @@ fn a_fresh_checkouts_first_edit_starts_from_the_graph_a_stored_compile_made() {
         let output = cargo_command("check", project, cache.path(), &target, "adaptive-app")
             .env("KACHE_SHARED_REF", "shared")
             .env("KACHE_KEEP_INCREMENTAL", "private")
-            // rustc takes its cwd remap without a nightly compiler.
-            .env("RUSTC_BOOTSTRAP", "1")
+            .env_remove("RUSTC_BOOTSTRAP")
+            .env(form_env.0, form_env.1)
             .output()
             .expect("failed to build the workspace fixture");
         assert!(
@@ -1238,8 +1252,10 @@ fn a_fresh_checkouts_first_edit_starts_from_the_graph_a_stored_compile_made() {
     edit_middle(&receiver, future + 2);
     let (attempt, donor) = seed(&build(&receiver, 2));
     assert_eq!(attempt, "imported");
+    // Windows names the donor in its verbatim spelling (`\\?\C:\...`).
+    let plain = |path: &Path| PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"));
     assert!(
-        donor.as_deref().is_some_and(|donor| donor.starts_with(&pool)),
+        donor.as_deref().is_some_and(|donor| plain(donor).starts_with(plain(&pool))),
         "donor {donor:?} is not the pool {}",
         pool.display()
     );
