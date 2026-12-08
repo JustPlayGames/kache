@@ -65,10 +65,7 @@ pub(crate) fn args_for(
     seeding: bool,
     cache_dir: impl FnOnce(&RustcArgs) -> PathBuf,
 ) -> Option<Vec<String>> {
-    if !cfg!(target_os = "linux")
-        || !seeding
-        || !args.iter().any(|arg| arg.contains("incremental="))
-    {
+    if !cfg!(target_os = "linux") || !seeding || !may_ask_for_incremental(args) {
         return None;
     }
     let parsed = RustcArgs::parse_for(args, env).ok()?;
@@ -109,6 +106,16 @@ pub(crate) fn args_for(
         env,
     )?
     .then_some(with)
+}
+
+/// Whether Cargo's arguments `args` may ask for incremental state, before
+/// they are parsed: they name it, or a response file (`@path`) may. Cargo
+/// writes a crate's arguments to one on Windows when the command line would
+/// pass its length limit, as a crate with many dependencies has: those were
+/// the largest crates, which never took the form.
+fn may_ask_for_incremental(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg.contains("incremental=") || arg.starts_with('@'))
 }
 
 /// Whether a unit whose arguments with the remap are `formed` compiles in
@@ -404,5 +411,15 @@ mod tests {
         assert!(!takes_form(&unit("app", &binary, true), edited));
         assert!(takes_form(&unit("other", &check, true), edited));
         assert!(!takes_form(&unit("mid", &library, true), edited));
+    }
+
+    /// A unit whose arguments Cargo put in a response file may still ask for
+    /// incremental state; one that names neither cannot.
+    #[test]
+    fn arguments_in_a_response_file_may_ask_for_incremental_state() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(may_ask_for_incremental(&args(&["rustc", "-C", "incremental=C:\\t\\debug\\incremental"])));
+        assert!(may_ask_for_incremental(&args(&["rustc", "@C:\\t\\rustc-args.txt"])));
+        assert!(!may_ask_for_incremental(&args(&["rustc", "--crate-name", "dep", "src/lib.rs"])));
     }
 }
