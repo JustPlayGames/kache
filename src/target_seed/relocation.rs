@@ -126,6 +126,12 @@ impl<'a> Relocation<'a> {
         }
     }
 
+    /// Whether the unit is a build script's run: its `out/` is the
+    /// script's `OUT_DIR`, files the script wrote.
+    pub(super) fn runs_a_script(&self) -> bool {
+        self.script.is_some()
+    }
+
     /// This relocation, copying the unit's compiler dep-info or leaving it
     /// out as `dep_info` says.
     pub(super) fn with_dep_info(self, dep_info: DepInfo) -> Self {
