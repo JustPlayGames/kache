@@ -5271,6 +5271,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         })
     }
 
+    /// Cache keys recorded in the local index that are known to exist on the
+    /// remote (`remote_put_at IS NOT NULL`), or all local keys when
+    /// `include_all` is true.
+    pub fn remote_keys(&self, include_all: bool) -> Result<Vec<String>> {
+        let sql = if include_all {
+            "SELECT cache_key FROM entries"
+        } else {
+            "SELECT cache_key FROM entries WHERE remote_put_at IS NOT NULL"
+        };
+        let db = self.db();
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Acquire a build lock for a cache key. Returns None if another process holds it.
     pub fn try_lock(&self, cache_key: &str) -> Result<Option<KeyLock>> {
         self.refuse_write("acquire a build lock")?;

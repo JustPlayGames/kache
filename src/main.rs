@@ -70,6 +70,7 @@ mod probe_memo;
 mod process_identity;
 mod remote;
 mod remote_backend;
+mod remote_bloom;
 mod remote_layout;
 mod remote_pack;
 mod remote_plan;
@@ -357,6 +358,7 @@ fn command_supports_json(command: &Option<Commands>) -> bool {
         Commands::Purge { .. }
         | Commands::Sync { .. }
         | Commands::SaveManifest { .. }
+        | Commands::PublishBloom { .. }
         | Commands::Telemetry { .. }
         | Commands::Logout
         | Commands::InstallShims { .. } => false,
@@ -1109,6 +1111,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             manifest_key,
             namespace,
         }) => cli::save_manifest(&config, manifest_key.as_deref(), namespace.as_deref()),
+        Some(Commands::PublishBloom { all, reset }) => cli::publish_bloom(&config, all, reset),
         Some(Commands::Daemon { command: None }) => service::status(json),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Status),

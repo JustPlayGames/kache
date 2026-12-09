@@ -103,6 +103,24 @@ fn remote_check_budget_ms(
         .expect("both synchronous demand budgets are positive")
 }
 
+/// Whether remote Bloom-filter miss short-circuiting is enabled. Defaults to
+/// `true` (silently a no-op until a publisher writes `<prefix>/_index/keys.kbf`);
+/// set `KACHE_REMOTE_KEY_BLOOM=0|off|false|no` to disable.
+fn remote_key_bloom_enabled() -> bool {
+    match std::env::var("KACHE_REMOTE_KEY_BLOOM") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Maximum age before a loaded remote Bloom filter stops short-circuiting misses.
+fn remote_bloom_max_age(refresh_secs: u64) -> Duration {
+    Duration::from_secs(refresh_secs.max(60).saturating_mul(3).max(300))
+}
+
 fn key_cache_miss_is_authoritative(refresh_secs: u64, age: Option<Duration>) -> bool {
     if refresh_secs == 0 {
         return false;
@@ -827,6 +845,71 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
         existing.client_epoch = normalized.client_epoch;
         existing.client_version = normalized.client_version.clone();
         Ok(existing)
+    }
+}
+
+/// Outcome of attempting to persist an upload intent without blocking on GC.
+enum PersistUploadOutcome {
+    Persisted(UploadJob),
+    GcBusy(UploadJob),
+}
+
+/// Like [`persist_upload_job`], but returns [`PersistUploadOutcome::GcBusy`]
+/// immediately if a GC sweep currently holds `gc.lock`. Used by wrapper
+/// processes in [`send_upload_job`] so compiling crates never stall for tens
+/// of seconds behind a background GC sweep: the running daemon still calls
+/// [`persist_upload_job_async`] on its own blocking pool upon receiving the
+/// request.
+fn try_persist_upload_job(config: &Config, job: &UploadJob) -> Result<PersistUploadOutcome> {
+    let normalized = normalize_upload_job(config, job)?;
+    let dir = config.upload_spool_dir();
+    ensure_upload_spool_dir_with(
+        &dir,
+        |path| std::fs::create_dir_all(path),
+        crate::atomic::fsync_dir,
+    )?;
+    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
+        existing.client_epoch = normalized.client_epoch;
+        existing.client_version = normalized.client_version.clone();
+        return Ok(PersistUploadOutcome::Persisted(existing));
+    }
+
+    let store = Store::open(config).context("opening store for upload intent publication")?;
+    let Some(_gc_lock) = store
+        .try_gc_lock()
+        .context("trying GC lock for upload intent publication")?
+    else {
+        return Ok(PersistUploadOutcome::GcBusy(normalized));
+    };
+    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
+        existing.client_epoch = normalized.client_epoch;
+        existing.client_version = normalized.client_version.clone();
+        return Ok(PersistUploadOutcome::Persisted(existing));
+    }
+    if !store.contains(&normalized.key) {
+        anyhow::bail!("local cache entry missing before upload intent publication");
+    }
+
+    let entries = std::fs::read_dir(&dir)
+        .with_context(|| format!("reading upload spool {}", dir.display()))?;
+    let existing_count = count_upload_spool_entries(entries)
+        .with_context(|| format!("reading upload spool {}", dir.display()))?;
+    if !upload_spool_has_capacity(existing_count) {
+        anyhow::bail!("upload spool is full ({UPLOAD_SPOOL_MAX_JOBS} jobs)");
+    }
+    let bytes = serde_json::to_vec(&normalized).context("serializing upload intent")?;
+    if !upload_intent_size_is_valid(bytes.len() as u64) {
+        anyhow::bail!("upload intent exceeds {UPLOAD_SPOOL_MAX_BYTES} bytes");
+    }
+    let path = upload_spool_path(config, &normalized.key);
+    if publish_upload_job_create_only(&path, &bytes)? {
+        Ok(PersistUploadOutcome::Persisted(normalized))
+    } else {
+        let mut existing = existing_upload_job(config, &normalized.key)?
+            .context("upload intent winner disappeared")?;
+        existing.client_epoch = normalized.client_epoch;
+        existing.client_version = normalized.client_version.clone();
+        Ok(PersistUploadOutcome::Persisted(existing))
     }
 }
 
@@ -1934,6 +2017,9 @@ pub(crate) struct Daemon {
     remote_backend: tokio::sync::OnceCell<Arc<dyn crate::remote_backend::RemoteBackend>>,
     v3_remote: tokio::sync::OnceCell<Arc<crate::cache_remote::V3Remote>>,
     key_cache: Arc<S3KeyCache>,
+    /// Compact remote key Bloom filter (`_index/keys.kbf`) for zero-cost miss
+    /// short-circuiting without paid bucket listing.
+    remote_bloom: Arc<crate::remote_bloom::RemoteBloomCache>,
     /// Degradation breaker consulted (and fed) by every remote op: HEAD
     /// probes, restores, uploads, and key-cache LISTs (kunobi-ninja/kache#327).
     remote_breaker: Arc<RemoteBreaker>,
@@ -2078,6 +2164,9 @@ pub(crate) struct Daemon {
     /// and publication requests. Compiler scheduling has its own permits.
     #[cfg(any(unix, windows))]
     execution_workers: Arc<tokio::sync::Semaphore>,
+    /// Bound concurrent blocking threads waiting on `gc.lock` while persisting
+    /// upload intents handed off by wrappers during a GC sweep.
+    upload_persist_semaphore: Arc<tokio::sync::Semaphore>,
     /// Compiles a client handed over (Commit accepted) whose worker has not
     /// returned yet. Shutdown waits for them ([`COMPILE_DRAIN_BOUND`]), and
     /// health reports them, so a restart can wait for none to be running.
@@ -2704,6 +2793,7 @@ impl Daemon {
             remote_backend: tokio::sync::OnceCell::new(),
             v3_remote: tokio::sync::OnceCell::new(),
             key_cache: Arc::new(S3KeyCache::new()),
+            remote_bloom: Arc::new(crate::remote_bloom::RemoteBloomCache::new()),
             remote_breaker: Arc::new(RemoteBreaker::new()),
             negative_keys: NegativeKeyCache::new(config.remote_negative_ttl_secs),
             remote_checks: KeyedSingleflight::new(REMOTE_CHECK_SINGLEFLIGHT_MAX_KEYS),
@@ -2758,6 +2848,7 @@ impl Daemon {
             readonly_skip_warned: Mutex::new(None),
             #[cfg(any(unix, windows))]
             execution_workers: Arc::new(tokio::sync::Semaphore::new(capacity.executions)),
+            upload_persist_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             compiles_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             capacity,
             config,
@@ -4647,14 +4738,20 @@ impl Daemon {
         }
         // Intent publication blocks on the cross-process GC lock (a
         // concurrent sweep can hold it for seconds) plus store open and
-        // `std::fs` work — park it on the blocking pool like the other
-        // store-touching handlers (#281) instead of an async worker.
+        // `std::fs` work — park it on the blocking pool behind a bounded
+        // semaphore so a burst of wrapper hand-offs during GC cannot saturate
+        // Tokio's blocking thread pool.
+        let _persist_permit = match self.upload_persist_semaphore.acquire().await {
+            Ok(permit) => permit,
+            Err(_) => return Response::err("upload persist semaphore closed"),
+        };
         let normalized_job = match persist_upload_job_async(&self.config, job).await {
             Ok(job) => job,
             Err(error) => {
                 return Response::err(format!("persisting upload intent failed: {error:#}"));
             }
         };
+        drop(_persist_permit);
 
         // If upload buffer is set up (server mode), push to it for async processing
         if let Some(tx) = self.upload_tx() {
@@ -4686,6 +4783,10 @@ impl Daemon {
             // before enqueueing. Retirement holds this same lock through unlink.
             if !upload_spool_path(&self.config, &job.key).exists() {
                 drop(pending);
+                let _persist_permit = match self.upload_persist_semaphore.acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => return Response::err("upload persist semaphore closed"),
+                };
                 job = match persist_upload_job_async(&self.config, &job).await {
                     Ok(job) => job,
                     Err(error) => {
@@ -4694,6 +4795,7 @@ impl Daemon {
                         ));
                     }
                 };
+                drop(_persist_permit);
                 continue;
             }
             pending.insert(job.key.clone());
@@ -5017,6 +5119,7 @@ impl Daemon {
     /// two views cannot contradict each other (#564).
     async fn note_key_present(&self, key: &str, crate_name: &str) {
         self.negative_keys.confirm_present(key);
+        self.remote_bloom.insert_known(key);
         self.key_cache
             .insert(key.to_string(), Some(crate_name))
             .await;
@@ -5282,6 +5385,15 @@ impl Daemon {
                 return Response::found(false);
             }
         }
+        if remote_key_bloom_enabled()
+            && self.remote_bloom.definitely_absent(
+                &req.key,
+                remote_bloom_max_age(self.config.remote_key_cache_refresh_secs),
+            )
+        {
+            tracing::debug!("remote bloom: {} absent (skipping remote)", &req.key);
+            return Response::found(false);
+        }
 
         let remote_cache = match deadline
             .run("demand backend initialization", self.cache_remote())
@@ -5475,6 +5587,7 @@ impl Daemon {
             Ok(dl) => {
                 breaker_permit.success();
                 if self.negative_keys.record_present(&knowledge) {
+                    self.remote_bloom.insert_known(&req.key);
                     self.key_cache
                         .insert(req.key.clone(), Some(cn.as_str()))
                         .await;
@@ -7760,17 +7873,27 @@ impl Daemon {
         })?;
         stats.duration_ms = started.elapsed().as_millis() as u64;
         if stats.cut_short {
-            // Stopped at its walk budget: more can go, so nothing backs off.
+            // Stopped at its walk budget: more can go, unless zero bytes were freed.
             tracing::info!(
                 "auto-gc: sweep stopped after {} entries at its walk budget; the next \
                  automatic sweep goes on",
                 stats.entries_evicted
             );
             if let Ok(after) = store.physical_size() {
-                crate::wrapper::record_auto_gc_cut_short(config, after, stats.bytes_held);
+                crate::wrapper::record_auto_gc_cut_short_with_freed(
+                    config,
+                    after,
+                    stats.bytes_held,
+                    stats.bytes_freed,
+                );
             }
         } else if let Ok(after) = store.physical_size() {
-            crate::wrapper::record_auto_gc_outcome(config, after, stats.bytes_held);
+            crate::wrapper::record_auto_gc_outcome_with_freed(
+                config,
+                after,
+                stats.bytes_held,
+                stats.bytes_freed,
+            );
         }
         Ok(stats)
     }
@@ -8950,6 +9073,38 @@ async fn server_main(
         None
     };
 
+    // Compact remote Bloom filter refresher: one GetObject on startup and per
+    // refresh interval when full key listing is disabled. Silently no-ops if
+    // `<prefix>/_index/keys.kbf` does not exist on the remote.
+    let bloom_handle = if config.remote.is_some()
+        && !config.remote_key_listing
+        && remote_key_bloom_enabled()
+    {
+        let bloom_daemon = daemon.clone();
+        let refresh_period = Duration::from_secs(config.remote_key_cache_refresh_secs.max(60));
+        Some(tokio::spawn(async move {
+            loop {
+                if let Some(remote_cfg) = bloom_daemon.config.remote.as_ref()
+                    && let Ok(remote_cache) = bloom_daemon.cache_remote().await
+                    && let Some(backend) = remote_cache.remote_backend()
+                {
+                    match bloom_daemon
+                        .remote_bloom
+                        .refresh_from_remote(backend.as_ref(), &remote_cfg.prefix)
+                        .await
+                    {
+                        Ok(true) => tracing::debug!("remote bloom: refreshed"),
+                        Ok(false) => tracing::debug!("remote bloom: not published on remote"),
+                        Err(e) => tracing::debug!("remote bloom refresh failed: {e:#}"),
+                    }
+                }
+                tokio::time::sleep(refresh_period).await;
+            }
+        }))
+    } else {
+        None
+    };
+
     // Manifest auto-prefetch: download manifest from S3 and prefetch expensive crates.
     // Runs once on startup — subsequent builds update the manifest via `kache save-manifest`.
     // The shared launcher also releases the warming barrier immediately when no
@@ -9072,7 +9227,7 @@ async fn server_main(
         h.abort();
     }
     // Stop producers before draining the tasks and taking the final counters.
-    let producers = [Some(sweep_handle), cache_handle, manifest_handle];
+    let producers = [Some(sweep_handle), cache_handle, bloom_handle, manifest_handle];
     for handle in producers.iter().flatten() {
         handle.abort();
     }
@@ -10677,11 +10832,23 @@ pub fn send_upload_job(
         client_epoch: build_epoch(),
         client_version: Some(VERSION.to_owned()),
     };
-    // Durability precedes the fire-and-forget socket write. If the daemon is
-    // absent or restarts after accepting bytes, startup replay still sees the
-    // intent and no successful local compile silently loses its upload.
-    let durable_job = persist_upload_job(config, &job)?;
-    let req = Request::Upload(durable_job);
+    // Try non-blocking durable spooling before the fire-and-forget socket write.
+    // When `gc.lock` is free this matches synchronous publication; when a GC
+    // sweep currently holds `gc.lock`, do not stall the exiting compiler wrapper
+    // for tens of seconds — hand the upload directly to the daemon, whose
+    // `handle_upload` persists it asynchronously once the sweep drops `gc.lock`.
+    let (outbound_job, persisted_locally) = match try_persist_upload_job(config, &job)? {
+        PersistUploadOutcome::Persisted(durable_job) => (durable_job, true),
+        PersistUploadOutcome::GcBusy(normalized_job) => {
+            tracing::debug!(
+                crate_name,
+                key = key_prefix(key),
+                "gc.lock busy; handing upload intent directly to daemon without blocking wrapper"
+            );
+            (normalized_job, false)
+        }
+    };
+    let req = Request::Upload(outbound_job);
 
     let key_short = key_prefix(key);
 
@@ -10700,11 +10867,19 @@ pub fn send_upload_job(
             match start_daemon_background() {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
-                    tracing::warn!(
-                        crate_name,
-                        key = key_short,
-                        "could not reach or start daemon; upload remains queued durably"
-                    );
+                    if persisted_locally {
+                        tracing::warn!(
+                            crate_name,
+                            key = key_short,
+                            "could not reach or start daemon; upload remains queued durably"
+                        );
+                    } else {
+                        tracing::debug!(
+                            crate_name,
+                            key = key_short,
+                            "gc.lock busy and daemon unreachable; skipping best-effort upload to avoid stalling build"
+                        );
+                    }
                     return Ok(());
                 }
             }

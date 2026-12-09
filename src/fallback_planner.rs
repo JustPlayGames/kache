@@ -271,9 +271,13 @@ impl PlannerDataSource for LocalPlannerSource<'_> {
     }
 
     async fn history_candidates(&self, crate_names: &[String]) -> Result<Vec<PrefetchCandidate>> {
-        let entries = self
-            .daemon
-            .with_store(|store| store.keys_for_crates(crate_names))?;
+        let daemon = Arc::clone(self.daemon);
+        let crate_names = crate_names.to_vec();
+        let entries = tokio::task::spawn_blocking(move || {
+            daemon.with_store(|store| store.keys_for_crates(&crate_names))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("history_candidates task failed: {e}"))??;
         Ok(entries
             .into_iter()
             .map(|entry| PrefetchCandidate {

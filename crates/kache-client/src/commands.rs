@@ -264,6 +264,17 @@ enum Commands {
         namespace: Option<String>,
     },
 
+    /// Merge known remote keys from the local index into the remote Bloom filter
+    #[command(hide = true)]
+    PublishBloom {
+        /// Include all local index keys rather than only keys stamped with remote_put_at
+        #[arg(long)]
+        all: bool,
+        /// Start a fresh Bloom filter instead of merging with the existing remote filter
+        #[arg(long)]
+        reset: bool,
+    },
+
     /// Show the background daemon's status, or start, stop or install it
     #[command(subcommand_required = false, display_order = 40)]
     Daemon {

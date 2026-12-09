@@ -607,6 +607,7 @@ fn read_auto_gc_backoff(cache_dir: &Path) -> Option<AutoGcBackoff> {
 /// left out what it leaves out of `held`, there is no backoff, and a record
 /// remains only to carry `held`. Otherwise the interval doubles, starting
 /// from the check interval, up to [`AUTO_GC_MAX_BACKOFF`].
+#[cfg(test)]
 fn next_auto_gc_backoff(
     previous: Option<AutoGcBackoff>,
     now: u64,
@@ -615,7 +616,26 @@ fn next_auto_gc_backoff(
     max_size: u64,
     budget: HeldBytesBudget,
 ) -> Option<AutoGcBackoff> {
-    if size_after.saturating_sub(budget.left_out(held)) <= auto_gc_threshold(max_size) {
+    next_auto_gc_backoff_with_freed(previous, now, size_after, held, 1, max_size, budget)
+}
+
+/// Like [`next_auto_gc_backoff`], but also backs off when a sweep freed zero
+/// bytes while the physical store remains above the trigger. Without this,
+/// builds adding hardlinked (held) blobs past the last `held` snapshot can
+/// trigger back-to-back zero-eviction sweeps with `interval_secs == 0`.
+fn next_auto_gc_backoff_with_freed(
+    previous: Option<AutoGcBackoff>,
+    now: u64,
+    size_after: u64,
+    held: u64,
+    bytes_freed: u64,
+    max_size: u64,
+    budget: HeldBytesBudget,
+) -> Option<AutoGcBackoff> {
+    let trigger = auto_gc_threshold(max_size);
+    let over_physical = size_after > trigger;
+    let over_effective = size_after.saturating_sub(budget.left_out(held)) > trigger;
+    if !over_effective && (bytes_freed > 0 || !over_physical) {
         return (held > 0).then_some(AutoGcBackoff {
             since: now,
             interval_secs: 0,
@@ -649,8 +669,9 @@ fn auto_gc_backoff_holds(
         return false;
     };
     let grown = total.saturating_sub(backoff.size_after);
+    let slack_base = max_size.max(backoff.held);
     now < backoff.since.saturating_add(backoff.interval_secs)
-        && grown <= max_size / 100 * AUTO_GC_SLACK_PERCENT
+        && grown <= slack_base / 100 * AUTO_GC_SLACK_PERCENT
 }
 
 /// The start condition of every automatic sweep, whichever driver asks: the
@@ -688,13 +709,27 @@ fn auto_gc_due_at(
 /// Called by every automatic driver after a sweep that left the store at
 /// `size_after`, `held` bytes of it held by target directories: store the
 /// next backoff, or clear it once the store is back under the trigger.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_auto_gc_outcome(config: &Config, size_after: u64, held: u64) {
+    record_auto_gc_outcome_with_freed(config, size_after, held, 1);
+}
+
+/// Like [`record_auto_gc_outcome`], threading `bytes_freed` so a sweep that
+/// freed zero bytes while the store stays over budget backs off instead of
+/// recording `interval_secs = 0`.
+pub(crate) fn record_auto_gc_outcome_with_freed(
+    config: &Config,
+    size_after: u64,
+    held: u64,
+    bytes_freed: u64,
+) {
     let path = auto_gc_backoff_path(&config.cache_dir);
-    let next = next_auto_gc_backoff(
+    let next = next_auto_gc_backoff_with_freed(
         read_auto_gc_backoff(&config.cache_dir),
         unix_now_secs(),
         size_after,
         held,
+        bytes_freed,
         config.max_size,
         config.held_bytes_budget,
     );
@@ -711,13 +746,24 @@ pub(crate) fn record_auto_gc_outcome(config: &Config, size_after: u64, held: u64
 }
 
 /// Called by every automatic driver after a sweep that stopped at its walk
-/// budget. More can go, so nothing backs off, but its probe is the newest
-/// account of what target directories hold. Without this a store swept only
-/// by such sweeps lost its `held` figure when [`AUTO_GC_HELD_TTL`] ran out,
-/// and every automatic check then found the whole store over the trigger
-/// (2026-10-31: `held` 157 GB expired, sweeps every 5 minutes with the
-/// store's own part under the trigger).
+/// budget. More can go, so nothing backs off unless the sweep made zero
+/// progress (`bytes_freed == 0`), in which case it backs off like any other
+/// zero-eviction sweep.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_auto_gc_cut_short(config: &Config, size_after: u64, held: u64) {
+    record_auto_gc_cut_short_with_freed(config, size_after, held, 1);
+}
+
+pub(crate) fn record_auto_gc_cut_short_with_freed(
+    config: &Config,
+    size_after: u64,
+    held: u64,
+    bytes_freed: u64,
+) {
+    if bytes_freed == 0 {
+        record_auto_gc_outcome_with_freed(config, size_after, held, 0);
+        return;
+    }
     let record = AutoGcBackoff {
         since: unix_now_secs(),
         interval_secs: 0,

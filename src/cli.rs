@@ -4596,11 +4596,19 @@ pub fn run_auto_gc_worker(config: &Config, retry_delay: std::time::Duration) {
         return;
     };
     match Store::open(config).and_then(|store| store.physical_size()) {
-        // Stopped at its walk budget: more can go, so nothing backs off.
-        Ok(size) if last.cut_short => {
-            crate::wrapper::record_auto_gc_cut_short(config, size, last.bytes_held)
-        }
-        Ok(size) => crate::wrapper::record_auto_gc_outcome(config, size, last.bytes_held),
+        // Stopped at its walk budget: more can go, unless zero bytes were freed.
+        Ok(size) if last.cut_short => crate::wrapper::record_auto_gc_cut_short_with_freed(
+            config,
+            size,
+            last.bytes_held,
+            last.bytes_freed,
+        ),
+        Ok(size) => crate::wrapper::record_auto_gc_outcome_with_freed(
+            config,
+            size,
+            last.bytes_held,
+            last.bytes_freed,
+        ),
         Err(e) => tracing::debug!("auto-gc: store size after the sweep unknown: {e:#}"),
     }
 }
@@ -9733,6 +9741,50 @@ pub fn save_manifest(
     }) {
         eprintln!("{warning}");
     }
+    Ok(())
+}
+
+/// Merge local remote-known keys into `<prefix>/_index/keys.kbf` so clients
+/// can skip remote HTTP round trips on misses without paid bucket listing.
+pub fn publish_bloom(config: &Config, all: bool, reset: bool) -> Result<()> {
+    if config.remote_readonly {
+        anyhow::bail!("cannot publish remote Bloom filter in read-only mode");
+    }
+    let remote = config
+        .remote
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no remote configured"))?;
+    let store = Store::open_read_only(config).context("opening local store")?;
+    let keys = store.remote_keys(all).context("reading keys from local store")?;
+    drop(store);
+    if keys.is_empty() && !reset {
+        eprintln!("No remote-known keys in local index (use --all to include all local keys)");
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    let report = rt.block_on(async {
+        let backend = crate::remote_backend::create_backend_for(
+            remote,
+            config.pull_request_prefix.as_deref(),
+            config.s3_pool_idle_secs,
+            config.remote_upload_timeout_secs,
+        )
+        .await?;
+        crate::remote_bloom::publish_merged_bloom(backend.as_ref(), &remote.prefix, &keys, reset)
+            .await
+    })?;
+    eprintln!(
+        "Published remote key Bloom filter: {} keys merged (total ~{}, {}/{} bits set, {} bytes compressed{})",
+        report.keys_added,
+        report.total_key_count,
+        report.bits_set,
+        report.m_bits,
+        report.compressed_bytes,
+        if report.rotated { ", rotated" } else { "" },
+    );
     Ok(())
 }
 

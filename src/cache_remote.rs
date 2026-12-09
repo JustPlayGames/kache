@@ -78,6 +78,12 @@ pub trait CacheRemote: Send + Sync {
         &self,
         crate_names: &HashSet<String>,
     ) -> Result<HashMap<String, String>>;
+
+    /// Underlying byte-object backend when this remote is backed by one (used
+    /// for compact metadata objects like `_index/keys.kbf`).
+    fn remote_backend(&self) -> Option<&Arc<dyn RemoteBackend>> {
+        None
+    }
 }
 
 /// v3 client-planner objects: build manifests, planner shards and
@@ -248,6 +254,10 @@ impl CacheRemote for V3Remote {
         crate_names: &HashSet<String>,
     ) -> Result<HashMap<String, String>> {
         self.layout().list_keys_for_crates(crate_names).await
+    }
+
+    fn remote_backend(&self) -> Option<&Arc<dyn RemoteBackend>> {
+        Some(&self.backend)
     }
 }
 

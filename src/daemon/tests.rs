@@ -16134,6 +16134,34 @@ fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
     assert!(store.contains(&key));
 }
 
+#[test]
+fn try_persist_upload_job_returns_gc_busy_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let key = test_cache_key("upload-gc-nonblocking");
+    seed_store_entry(&config, &key, "serde", dir.path());
+    let store = Store::open(&config).unwrap();
+    let held_gc = store.acquire_gc_lock().unwrap();
+    let job = UploadJob {
+        key: key.clone(),
+        entry_dir: "/ignored".into(),
+        crate_name: "serde".into(),
+        client_epoch: 0,
+        client_version: None,
+    };
+    let started = std::time::Instant::now();
+    let outcome = try_persist_upload_job(&config, &job).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "wrapper must not block behind gc.lock"
+    );
+    assert!(matches!(outcome, PersistUploadOutcome::GcBusy(_)));
+    drop(held_gc);
+    let outcome = try_persist_upload_job(&config, &job).unwrap();
+    assert!(matches!(outcome, PersistUploadOutcome::Persisted(_)));
+    assert!(upload_spool_path(&config, &key).is_file());
+}
+
 #[tokio::test]
 async fn upload_pipeline_drain_deadline_includes_a_blocked_enqueue_task() {
     let job = UploadJob {

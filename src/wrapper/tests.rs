@@ -2066,6 +2066,29 @@ fn record_auto_gc_outcome_persists_the_backoff_until_the_store_fits() {
     assert!(auto_gc_sweep_due(&cfg, 5000));
 }
 
+#[test]
+fn zero_freed_sweep_backs_off_even_when_held_covers_excess() {
+    // max 1000 -> trigger 880. Physical store is 5000, held is 4120, so
+    // unheld is 880 <= trigger; when bytes_freed == 0, we must still back off
+    // rather than writing interval_secs == 0 and thrashing sweeps.
+    let record = next_auto_gc_backoff_with_freed(
+        None,
+        100,
+        5000,
+        4120,
+        0,
+        1000,
+        HeldBytesBudget::LeftOut,
+    )
+    .unwrap();
+    assert_eq!(record.interval_secs, 600);
+    assert_eq!(record.held, 4120);
+    // Slack scales with held bytes (10% of 4120 = 412) so adding 300 bytes of
+    // newly linked target blobs does not cancel the backoff immediately.
+    assert!(auto_gc_backoff_holds(Some(record), 200, 5300, 1000));
+    assert!(!auto_gc_backoff_holds(Some(record), 200, 5413, 1000));
+}
+
 /// #131: explain_miss names exactly the key groups whose digests changed
 /// vs the crate's last hit in the same tree — and stays silent (and
 /// log-read-free) when disabled, on hits, or with no prior hit.
