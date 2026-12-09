@@ -393,7 +393,7 @@ impl RustcCompiler {
             compile::IncrementalMode::Strip | compile::IncrementalMode::Stored
                 if on_dep_info.is_none() && self.parallel_front_end =>
             {
-                crate::rustc_threads::for_stored_metadata_compile(
+                crate::rustc_threads::for_stored_compile(
                     &self.invocation_env,
                     parsed,
                     all_args,

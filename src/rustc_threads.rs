@@ -34,7 +34,7 @@ use crate::invocation::InvocationEnv;
 pub(crate) const ENV: &str = "KACHE_RUSTC_THREADS";
 
 /// Opt-out variable (`0`, `off`, `false`, `no`) for applying `KACHE_RUSTC_THREADS`
-/// to stored metadata-only (`check`/`clippy`) compiles on deterministic nightlies.
+/// to stored compiles (metadata, rlibs, and leaf executables) on deterministic nightlies.
 pub(crate) const STORED_ENV: &str = "KACHE_RUSTC_STORED_THREADS";
 
 /// First nightly commit date whose parallel front end emits byte-identical `.rmeta`
@@ -124,17 +124,18 @@ fn stored_enabled_value(value: Option<&str>) -> bool {
     )
 }
 
-/// What a stored metadata-only compile (`cargo check` / `cargo clippy`, never
-/// emitting `link`) gets when the underlying `rustc` is a nightly dated
-/// `>= 2026-10-22` whose parallel front end emits deterministic `.rmeta` bytes
-/// identical to `-Zthreads=1`. Never sets `RUSTC_BOOTSTRAP` and never changes
-/// cache keys.
-pub(crate) fn for_stored_metadata_compile(
+/// What a stored compile gets when the underlying `rustc` is a nightly dated
+/// `>= 2026-10-22` whose parallel front end emits byte-identical metadata and
+/// codegen outputs to `-Zthreads=1`. Applies to metadata-only (`check`/`clippy`),
+/// `lib`/`rlib`, and leaf user-facing executable (`bin`/`--test`) compiles
+/// (excluding `proc-macro`, `dylib`, `cdylib`, and `staticlib`). Never sets
+/// `RUSTC_BOOTSTRAP` and never changes cache keys.
+pub(crate) fn for_stored_compile(
     env: &InvocationEnv,
     parsed: &RustcArgs,
     args: &[String],
 ) -> Option<Threads> {
-    if !stored_enabled(env) || parsed.emits_link() {
+    if !stored_enabled(env) || !stored_output_supported(parsed) {
         return None;
     }
     let threads = configured(env)?;
@@ -151,6 +152,19 @@ pub(crate) fn for_stored_metadata_compile(
         args: vec![format!("-Zthreads={threads}")],
         bootstrap: false,
     })
+}
+
+/// Whether `parsed` emits only metadata, a library `.rlib`, or a leaf executable
+/// (`bin`/`--test`), excluding `proc-macro`/`dylib`/`cdylib`/`staticlib`.
+fn stored_output_supported(parsed: &RustcArgs) -> bool {
+    if !parsed.emits_link() {
+        return true;
+    }
+    if parsed.has_crate_type(|kind| matches!(kind, "proc-macro" | "dylib" | "cdylib" | "staticlib"))
+    {
+        return false;
+    }
+    parsed.emits_rlib() || parsed.is_user_facing_executable()
 }
 
 /// Whether `rustc -vV` describes a nightly/dev compiler dated on or after
@@ -385,23 +399,37 @@ mod tests {
 
         let check_args = args(&[&modern, "--crate-name", "a", "--emit=dep-info,metadata", "a.rs"]);
         let parsed = RustcArgs::parse_for(&check_args, &env).unwrap();
-        assert_eq!(
-            for_stored_metadata_compile(&env, &parsed, &check_args),
-            Some(Threads { args: args(&["-Zthreads=8"]), bootstrap: false })
-        );
+        let expected = Some(Threads { args: args(&["-Zthreads=8"]), bootstrap: false });
+        assert_eq!(for_stored_compile(&env, &parsed, &check_args), expected);
 
-        // Link emits are untouched.
-        let link_args = args(&[&modern, "--crate-name", "a", "--emit=dep-info,metadata,link", "a.rs"]);
-        let parsed_link = RustcArgs::parse_for(&link_args, &env).unwrap();
-        assert_eq!(for_stored_metadata_compile(&env, &parsed_link, &link_args), None);
+        // rlib and leaf bin/test compiles also get -Zthreads on modern nightlies.
+        let rlib_args = args(&[&modern, "--crate-name", "a", "--crate-type", "lib", "--emit=dep-info,metadata,link", "a.rs"]);
+        let parsed_rlib = RustcArgs::parse_for(&rlib_args, &env).unwrap();
+        assert_eq!(for_stored_compile(&env, &parsed_rlib, &rlib_args), expected);
+
+        let test_args = args(&[&modern, "--crate-name", "a", "--test", "--emit=dep-info,link", "a.rs"]);
+        let parsed_test = RustcArgs::parse_for(&test_args, &env).unwrap();
+        assert_eq!(for_stored_compile(&env, &parsed_test, &test_args), expected);
+
+        let bin_args = args(&[&modern, "--crate-name", "a", "--crate-type", "bin", "--emit=dep-info,link", "a.rs"]);
+        let parsed_bin = RustcArgs::parse_for(&bin_args, &env).unwrap();
+        assert_eq!(for_stored_compile(&env, &parsed_bin, &bin_args), expected);
+
+        // proc-macro / dylib / cdylib / staticlib stay untouched.
+        for kind in ["proc-macro", "dylib", "cdylib", "staticlib"] {
+            let pm_args = args(&[&modern, "--crate-name", "a", "--crate-type", kind, "--emit=dep-info,link", "a.rs"]);
+            let parsed_pm = RustcArgs::parse_for(&pm_args, &env).unwrap();
+            assert_eq!(for_stored_compile(&env, &parsed_pm, &pm_args), None, "{kind} untouched");
+        }
 
         // Pre-2026-10-22 nightly is untouched.
         let old_args = args(&[&old, "--crate-name", "a", "--emit=dep-info,metadata", "a.rs"]);
         let parsed_old = RustcArgs::parse_for(&old_args, &env).unwrap();
-        assert_eq!(for_stored_metadata_compile(&env, &parsed_old, &old_args), None);
+        assert_eq!(for_stored_compile(&env, &parsed_old, &old_args), None);
 
         // Opt-out via KACHE_RUSTC_STORED_THREADS=0.
         env.set(STORED_ENV, "0");
-        assert_eq!(for_stored_metadata_compile(&env, &parsed, &check_args), None);
+        assert_eq!(for_stored_compile(&env, &parsed, &check_args), None);
+        assert_eq!(for_stored_compile(&env, &parsed_rlib, &rlib_args), None);
     }
 }
