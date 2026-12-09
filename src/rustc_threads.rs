@@ -33,6 +33,14 @@ use crate::invocation::InvocationEnv;
 /// The variable that turns the parallel front end on, with its thread count.
 pub(crate) const ENV: &str = "KACHE_RUSTC_THREADS";
 
+/// Opt-out variable (`0`, `off`, `false`, `no`) for applying `KACHE_RUSTC_THREADS`
+/// to stored metadata-only (`check`/`clippy`) compiles on deterministic nightlies.
+pub(crate) const STORED_ENV: &str = "KACHE_RUSTC_STORED_THREADS";
+
+/// First nightly commit date whose parallel front end emits byte-identical `.rmeta`
+/// metadata to `-Zthreads=1` (upstream deterministic parallel frontend metadata).
+const DETERMINISTIC_METADATA_NIGHTLY_FROM: &str = "2026-10-22";
+
 /// The most threads one compile is given.
 pub(crate) const MAX_THREADS: u32 = 64;
 
@@ -101,6 +109,88 @@ pub(crate) fn for_private_compile(
         args,
         nightly || caller_bootstrap || bootstrap,
     ))
+}
+
+/// Whether `KACHE_RUSTC_STORED_THREADS` allows parallel front-end threads on
+/// stored metadata-only compiles (enabled by default unless set to `0`/`off`/`false`/`no`).
+pub(crate) fn stored_enabled(env: &InvocationEnv) -> bool {
+    stored_enabled_value(env.var(STORED_ENV).ok().as_deref())
+}
+
+fn stored_enabled_value(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// What a stored metadata-only compile (`cargo check` / `cargo clippy`, never
+/// emitting `link`) gets when the underlying `rustc` is a nightly dated
+/// `>= 2026-10-22` whose parallel front end emits deterministic `.rmeta` bytes
+/// identical to `-Zthreads=1`. Never sets `RUSTC_BOOTSTRAP` and never changes
+/// cache keys.
+pub(crate) fn for_stored_metadata_compile(
+    env: &InvocationEnv,
+    parsed: &RustcArgs,
+    args: &[String],
+) -> Option<Threads> {
+    if !stored_enabled(env) || parsed.emits_link() {
+        return None;
+    }
+    let threads = configured(env)?;
+    parsed.crate_name.as_ref()?;
+    if parsed.runs_parallel_frontend() || chooses(args, "threads") {
+        return None;
+    }
+    let compiler = parsed.inner_rustc.as_deref().unwrap_or(&parsed.rustc);
+    let version = crate::cache_key::rustc_version_text_for(compiler, env)?;
+    if !deterministic_metadata_nightly(&version) {
+        return None;
+    }
+    Some(Threads {
+        args: vec![format!("-Zthreads={threads}")],
+        bootstrap: false,
+    })
+}
+
+/// Whether `rustc -vV` describes a nightly/dev compiler dated on or after
+/// [`DETERMINISTIC_METADATA_NIGHTLY_FROM`].
+pub(crate) fn deterministic_metadata_nightly(version: &str) -> bool {
+    if accepts_unstable(version) != Some(true) {
+        return false;
+    }
+    let Some(date) = commit_date(version) else {
+        return false;
+    };
+    date >= DETERMINISTIC_METADATA_NIGHTLY_FROM
+}
+
+fn commit_date(version: &str) -> Option<&str> {
+    if let Some(date) = version
+        .lines()
+        .find_map(|line| line.strip_prefix("commit-date: "))
+        .map(str::trim)
+        .filter(|d| is_iso_date(d))
+    {
+        return Some(date);
+    }
+    // Fallback to the `(<hash> YYYY-MM-DD)` paren in the first line.
+    let first = version.lines().next()?;
+    let inside = first.split_once('(')?.1.split_once(')')?.0;
+    inside
+        .split_whitespace()
+        .last()
+        .filter(|d| is_iso_date(d))
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 /// The arguments for `threads` threads; `unstable_allowed`: the compile
@@ -241,5 +331,77 @@ mod tests {
         assert_eq!(accepts_unstable(nightly), Some(true));
         assert_eq!(accepts_unstable("rustc 1.102.0-dev"), Some(true));
         assert_eq!(accepts_unstable(""), None);
+    }
+
+    #[test]
+    fn deterministic_metadata_nightly_gates_on_nightly_and_commit_date() {
+        let modern = "rustc 1.102.0-nightly (522d96a57 2026-12-05)\ncommit-date: 2026-12-05\nrelease: 1.102.0-nightly\n";
+        let boundary = "rustc 1.101.0-nightly (aaaaaaaaa 2026-10-22)\ncommit-date: 2026-10-22\nrelease: 1.101.0-nightly\n";
+        let too_old = "rustc 1.101.0-nightly (8006091eb 2026-10-21)\ncommit-date: 2026-10-21\nrelease: 1.101.0-nightly\n";
+        let wasm_old = "rustc 1.100.0-nightly (111111111 2026-09-20)\ncommit-date: 2026-09-20\nrelease: 1.100.0-nightly\n";
+        let stable = "rustc 1.100.1 (222222222 2026-12-05)\ncommit-date: 2026-12-05\nrelease: 1.100.1\n";
+        let no_date = "rustc 1.102.0-nightly (fixture)\nrelease: 1.102.0-nightly\n";
+        assert!(deterministic_metadata_nightly(modern));
+        assert!(deterministic_metadata_nightly(boundary));
+        assert!(!deterministic_metadata_nightly(too_old));
+        assert!(!deterministic_metadata_nightly(wasm_old));
+        assert!(!deterministic_metadata_nightly(stable));
+        assert!(!deterministic_metadata_nightly(no_date));
+
+        assert!(stored_enabled_value(None));
+        assert!(stored_enabled_value(Some("1")));
+        assert!(!stored_enabled_value(Some("0")));
+        assert!(!stored_enabled_value(Some("off")));
+        assert!(!stored_enabled_value(Some("FALSE")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_metadata_compile_uses_threads_only_on_deterministic_nightly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let make_rustc = |name: &str, out: &str| {
+            let path = root.join(name);
+            kache_fs::testutil::write_executable(&path, format!("#!/bin/sh\nprintf '{out}'\n"));
+            path.to_string_lossy().into_owned()
+        };
+        let modern = make_rustc(
+            "modern",
+            "rustc 1.102.0-nightly (522d96a57 2026-12-05)\\ncommit-date: 2026-12-05\\nrelease: 1.102.0-nightly\\n",
+        );
+        let old = make_rustc(
+            "old",
+            "rustc 1.100.0-nightly (111111111 2026-09-20)\\ncommit-date: 2026-09-20\\nrelease: 1.100.0-nightly\\n",
+        );
+
+        let mut env = InvocationEnv::from_parts(
+            Vec::<(std::ffi::OsString, std::ffi::OsString)>::new(),
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        env.set("KACHE_CACHE_DIR", root.join("cache"));
+        env.set(ENV, "8");
+
+        let check_args = args(&[&modern, "--crate-name", "a", "--emit=dep-info,metadata", "a.rs"]);
+        let parsed = RustcArgs::parse_for(&check_args, &env).unwrap();
+        assert_eq!(
+            for_stored_metadata_compile(&env, &parsed, &check_args),
+            Some(Threads { args: args(&["-Zthreads=8"]), bootstrap: false })
+        );
+
+        // Link emits are untouched.
+        let link_args = args(&[&modern, "--crate-name", "a", "--emit=dep-info,metadata,link", "a.rs"]);
+        let parsed_link = RustcArgs::parse_for(&link_args, &env).unwrap();
+        assert_eq!(for_stored_metadata_compile(&env, &parsed_link, &link_args), None);
+
+        // Pre-2026-10-22 nightly is untouched.
+        let old_args = args(&[&old, "--crate-name", "a", "--emit=dep-info,metadata", "a.rs"]);
+        let parsed_old = RustcArgs::parse_for(&old_args, &env).unwrap();
+        assert_eq!(for_stored_metadata_compile(&env, &parsed_old, &old_args), None);
+
+        // Opt-out via KACHE_RUSTC_STORED_THREADS=0.
+        env.set(STORED_ENV, "0");
+        assert_eq!(for_stored_metadata_compile(&env, &parsed, &check_args), None);
     }
 }

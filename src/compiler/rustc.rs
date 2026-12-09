@@ -373,10 +373,12 @@ impl RustcCompiler {
         };
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
         // A private incremental compile that runs to its end may take rustc's
-        // parallel front end (`KACHE_RUSTC_THREADS`). A stored one never does,
-        // nor one that may stop at its dep-info for a stored artifact: its
-        // threads would hold jobserver tokens a stopped compile never gives
-        // back, and its stop must stay as cheap as it was.
+        // parallel front end (`KACHE_RUSTC_THREADS`). Stored metadata-only
+        // compiles (`check`/`clippy`) also take it on nightlies >= 2026-10-22
+        // whose parallel front end emits byte-identical `.rmeta` metadata
+        // (opt-out via `KACHE_RUSTC_STORED_THREADS=0`). A compile that may stop
+        // at its dep-info never takes it: its threads hold jobserver tokens a
+        // stopped compile never gives back.
         let threads = match incremental_mode {
             compile::IncrementalMode::PreserveIsolated { bootstrap }
                 if on_dep_info.is_none() && self.parallel_front_end =>
@@ -386,6 +388,15 @@ impl RustcCompiler {
                     parsed,
                     all_args,
                     bootstrap,
+                )
+            }
+            compile::IncrementalMode::Strip | compile::IncrementalMode::Stored
+                if on_dep_info.is_none() && self.parallel_front_end =>
+            {
+                crate::rustc_threads::for_stored_metadata_compile(
+                    &self.invocation_env,
+                    parsed,
+                    all_args,
                 )
             }
             _ => None,
