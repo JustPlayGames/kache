@@ -476,6 +476,56 @@ fn source_suffix_marker_keeps_only_the_file_extension() {
     assert_eq!(source_suffix_marker("x.y/unit"), "\0source-suffix=");
 }
 
+/// Each PIC/PIE spelling emits different code, so each gets its own key.
+/// Unix only: the key runs a shell fixture.
+#[cfg(unix)]
+#[test]
+fn each_pic_spelling_has_its_own_cc_key() {
+    // The key reads the current directory and env through the prefix maps.
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("unit.c");
+    fs::write(&source, "int x;\n").unwrap();
+    let fake_cc =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_cc_diagnostics.sh");
+    let compiler = CcCompiler::new();
+    let file_hasher = crate::cache_key::FileHasher::new();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = dir.path().join("cache");
+    let key = |flags: &[&str]| {
+        let mut args = vec![
+            fake_cc.to_string_lossy().into_owned(),
+            "-c".into(),
+            source.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        compiler
+            .cache_key(
+                &compiler.parse(&args).unwrap(),
+                &KeyCtx {
+                    invocation_env: &crate::invocation::InvocationEnv::capture(),
+                    file_hasher: &file_hasher,
+                    path_normalizer: &path_normalizer,
+                    cache_dir: &cache,
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+            )
+            .unwrap()
+    };
+    let keys: Vec<_> = [&[][..], &["-fPIC"], &["-fpic"], &["-fPIE"], &["-fpie"]]
+        .iter()
+        .map(|flags| key(flags))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn terminal_formatting_shares_cc_keys_with_cold_and_warm_probes() {
@@ -1404,12 +1454,15 @@ fn parse_std_strips_prefix() {
 
 #[test]
 fn parse_pic_flags() {
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC"])).unwrap();
-    assert!(parsed.pic);
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fpic"])).unwrap();
-    assert!(parsed.pic);
+    for flag in ["-fPIC", "-fpic", "-fPIE", "-fpie"] {
+        let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", flag])).unwrap();
+        assert_eq!(parsed.pic, Some(flag));
+    }
     let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c"])).unwrap();
-    assert!(!parsed.pic);
+    assert_eq!(parsed.pic, None);
+    // The last spelling wins, as it does for the compiler.
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC", "-fpie"])).unwrap();
+    assert_eq!(parsed.pic, Some("-fpie"));
 }
 
 // ── parser: depinfo ─────────────────────────────────────────
@@ -2005,6 +2058,8 @@ fn cc_flags_table_classifies_known_cache_safe_flags() {
         "-std=c11",
         "-fPIC",
         "-fpic", // modeled codegen
+        "-fPIE",
+        "-fpie",
         "-DFOO=1",
         "-Iinclude",
         "-isystem",
@@ -5264,14 +5319,86 @@ fn compose_cc_args_handles_double_dash_as_first_token() {
 #[cfg(unix)]
 #[test]
 fn preprocess_hash_bails_on_empty_stdout() {
-    // `true` ignores args and prints nothing → empty preprocessor
-    // output, which the tripwire refuses. (A legitimately empty TU —
-    // all comments / all `#if 0` — also lands here; refusing to cache
-    // it is a safe non-cache, the conservative trade-off.)
+    // An empty stdout from a driver that ignores its arguments is
+    // insufficient to prove that the translation unit is empty.
     let parsed = CcArgs::parse(&s(&["true", "-c", "a.c"])).unwrap();
     let err =
         preprocess_hash(&parsed, &[], &crate::cache_key::FileHasher::new(), false).unwrap_err();
     assert!(err.to_string().contains("no output"), "got: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_expansion_requires_gnu_flags_and_a_captured_read_set() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    fs::write(cwd.join("unit.c"), "/* empty */\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        [("PATH", "/usr/bin:/bin")],
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+
+    for (program, capture) in [("cc", false), ("clang-cl", true)] {
+        let driver = cwd.join(program);
+        kache_fs::testutil::write_executable(
+            &driver,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -dependency-file)
+            shift
+            shift
+            printf '__kache_preprocess_memo: unit.c\n' > "$1"
+            ;;
+        -o)
+            shift
+            : > "$1"
+            ;;
+    esac
+    shift
+done
+"#,
+        );
+        let parsed =
+            CcArgs::parse_for(&s(&[driver.to_str().unwrap(), "-c", "unit.c"]), &env).unwrap();
+        let error = preprocess_hash(&parsed, &[], &hasher, capture).unwrap_err();
+        assert!(
+            error.to_string().contains("no output"),
+            "{program}: {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_gnu_expansion_requires_a_successful_probe_and_empty_output_file() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "a.c"])).unwrap();
+    for (status, content, confirmed) in [
+        (0, Some(&b""[..]), true),
+        (0, Some(&b"int x;"[..]), false),
+        (0, None, false),
+        (1 << 8, Some(&b""[..]), false),
+    ] {
+        let result = confirms_empty_gnu_expansion(&parsed, &[], |args| {
+            assert_eq!(&args[..3], &["-E", "-P", "a.c"]);
+            assert_eq!(args[3], "-o");
+            if let Some(content) = content {
+                std::fs::write(&args[4], content)?;
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(result, confirmed);
+    }
 }
 
 #[test]
@@ -10498,7 +10625,6 @@ mod properties {
 
     /// Modeled flags outside the families `modeled_value_change` varies.
     const NEUTRAL_UNITS: &[&[&str]] = &[
-        &["-fPIC"],
         &["-Iinclude"],
         &["-Wall"],
         &["-MD"],
@@ -10556,7 +10682,13 @@ mod properties {
     /// flags; `-D` reaches the key through the preprocessor argv instead.
     fn keyed_fields(
         parsed: &CcArgs,
-    ) -> (Option<OptLevel>, Option<u8>, Option<String>, bool, String) {
+    ) -> (
+        Option<OptLevel>,
+        Option<u8>,
+        Option<String>,
+        Option<&'static str>,
+        String,
+    ) {
         (
             parsed.optimization,
             parsed.debug_level,
@@ -10583,6 +10715,11 @@ mod properties {
                 false
             )),
             distinct(&["-g0", "-g1", "-g2", "-g3"]).prop_map(move |(a, b)| (one(a), one(b), false)),
+            distinct(&["-fPIC", "-fpic", "-fPIE", "-fpie"]).prop_map(move |(a, b)| (
+                one(a),
+                one(b),
+                false
+            )),
             distinct(&[
                 "-std=c99",
                 "-std=c11",

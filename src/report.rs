@@ -2214,6 +2214,26 @@ pub(crate) fn is_edit_rebuild(reason: &str) -> bool {
 /// What every kept-lane compile's reason starts with.
 const KEPT_REASON: &str = "incremental kept";
 
+/// A kept-lane compile in words, without what put the crate on the lane.
+const KEPT_WORDS: &str =
+    "edit rebuild: rustc rebuilt a crate from its kept incremental state (incremental kept)";
+
+/// A kept-lane reason in words with what put the crate on the lane, which
+/// its reason names after the colon (`incremental kept: builds on
+/// platform_core`, `changed here`, `every unit`): every view groups rows by
+/// the reason, so words without it showed one identical row per changed
+/// crate (`kache explain --all` listed about 80 of them on the build
+/// machine, 2026-12-02). `None` for any other reason.
+fn kept_words(reason: &str) -> Option<String> {
+    let why = reason.trim().strip_prefix(KEPT_REASON)?;
+    match why.strip_prefix(':').map(str::trim) {
+        Some(why) if !why.is_empty() => Some(format!(
+            "edit rebuild: rustc rebuilt a crate from its kept incremental state ({KEPT_REASON}: {why})"
+        )),
+        _ => Some(KEPT_WORDS.to_string()),
+    }
+}
+
 /// Plain words for the passthrough reasons a reader would not recognize, the
 /// way probes read as compiler queries. `None` for a reason that already says
 /// what happened.
@@ -2228,9 +2248,7 @@ pub(crate) fn uncached_reason_label(reason: &str) -> Option<&'static str> {
         "adaptive active" => Some(
             "edit rebuild: rustc rebuilt a crate still being edited incrementally (adaptive active)",
         ),
-        reason if reason.starts_with(KEPT_REASON) => Some(
-            "edit rebuild: rustc rebuilt a crate from its kept incremental state (incremental kept)",
-        ),
+        reason if reason.starts_with(KEPT_REASON) => Some(KEPT_WORDS),
         "inputs-changed" => Some("inputs changed, so this compile was not stored"),
         "build-script-inputs-changed" => {
             Some("build-script inputs changed, so this compile was not stored")
@@ -2242,6 +2260,9 @@ pub(crate) fn uncached_reason_label(reason: &str) -> Option<&'static str> {
 /// A passthrough reason as a report row shows it.
 pub(crate) fn uncached_reason_words(reason: &str) -> String {
     let reason = reason.trim();
+    if let Some(words) = kept_words(reason) {
+        return words;
+    }
     if let Some(label) = uncached_reason_label(reason) {
         return label.to_string();
     }
@@ -2274,6 +2295,9 @@ fn detail_words(detail: &str) -> String {
             .map(detail_words)
             .collect::<Vec<_>>()
             .join("; ");
+    }
+    if let Some(words) = kept_words(detail) {
+        return words;
     }
     if let Some(label) = uncached_reason_label(detail) {
         return label.to_string();

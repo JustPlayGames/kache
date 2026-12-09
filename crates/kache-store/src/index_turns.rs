@@ -72,8 +72,8 @@ mod imp {
     const WAIT_STEP: Duration = Duration::from_micros(500);
     const MAX_WAIT_STEP: Duration = Duration::from_millis(50);
 
-    /// How long the writer whose turn it is may be silent before the next in
-    /// line asks whether its process is still there.
+    /// How long the writer whose turn it is may be silent before a waiter
+    /// asks whether its process is still there.
     const SILENT_HEAD: Duration = Duration::from_millis(20);
 
     /// The size of the turns file.
@@ -92,9 +92,9 @@ mod imp {
     const W_SLOTS: usize = 64;
     /// The process holding each slot's ticket.
     const W_PIDS: usize = W_SLOTS + RING;
-    /// Tickets the file tells apart. More waiters at once than this only
-    /// lose the instant skip of a ticket that is done (the stale-head rule
-    /// still passes it over).
+    /// Tickets the file tells apart. A served ticket further behind the next
+    /// one has lost its slot (its done mark and process) and is passed over
+    /// at once unless it beats as the head.
     const RING: usize = 976;
 
     const NO_TICKET: u64 = u64::MAX;
@@ -282,9 +282,30 @@ mod imp {
         }
 
         /// Pass over the served ticket when its writer is gone or silent.
-        fn skip_stale(&self, serving: u64) {
-            if serving >= self.word(W_NEXT).load(SeqCst) {
-                return;
+        ///
+        /// A served ticket more than [`RING`] behind the next one whose slot a
+        /// later ticket took has lost its done mark and process: unless its
+        /// writer is beating as the head, it is passed over at once, and so is
+        /// every such ticket after it (a pile of more than [`RING`] waiters
+        /// that gave up would otherwise cost a [`STALE_HEAD`] each).
+        fn skip_stale(&self, mut serving: u64) {
+            loop {
+                let next = self.word(W_NEXT).load(SeqCst);
+                if serving >= next {
+                    return;
+                }
+                let slot = self.word(W_SLOTS + serving as usize % RING).load(SeqCst) >> 1;
+                if next - serving <= RING as u64 || slot == serving {
+                    break;
+                }
+                let beating = self.word(W_HEAD_TICKET).load(SeqCst) == serving
+                    && now_ns().saturating_sub(self.word(W_HEAD_BEAT).load(SeqCst))
+                        <= SILENT_HEAD.as_nanos() as u64;
+                if beating {
+                    return;
+                }
+                self.pass(serving);
+                serving = self.serving();
             }
             let since = if self.word(W_HEAD_TICKET).load(SeqCst) == serving {
                 self.word(W_HEAD_BEAT).load(SeqCst)
@@ -379,10 +400,13 @@ mod imp {
                     return true;
                 }
                 let ahead = (ticket - serving).min(1_000) as u32;
-                if ahead == 1 {
-                    // The next in line watches the head.
-                    self.queue.skip_stale(serving);
-                }
+                // Every waiter watches the head, not only the next in line:
+                // when the next in line gave up or died, no one else would
+                // pass a dead head over and the line would stand still for
+                // good (the build machine's stood at one ticket for a day,
+                // 12-03). The pass is a compare-and-swap, so waiters that
+                // look at once move the line one ticket.
+                self.queue.skip_stale(serving);
                 let step = (WAIT_STEP * ahead).min(MAX_WAIT_STEP);
                 std::thread::sleep(step.min(left));
             }

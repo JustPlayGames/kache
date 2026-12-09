@@ -120,6 +120,7 @@ use kache_ipc as transport;
 mod tree_stamp;
 mod tui;
 mod tui_sessions;
+mod unit_outdated;
 mod unit_prune;
 mod verify_compare;
 mod volume_gc;
@@ -1722,8 +1723,16 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
         .var_os(kache_client::FRONTEND_DAEMON_LOST_ENV)
         .is_some();
     context.env.remove(kache_client::FRONTEND_DAEMON_LOST_ENV);
+    // The frontend's daemon took this compile and gave it back before
+    // anything was shown (upstream #2121): compile it here, asking no daemon.
+    #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
+    let mut handed_back = context
+        .env
+        .var_os(kache_ipc::execution::HANDED_BACK_ENV)
+        .is_some();
+    context.env.remove(kache_ipc::execution::HANDED_BACK_ENV);
     #[cfg(any(unix, windows))]
-    let config = if declined || lost || daemon_attempted {
+    let config = if declined || lost || handed_back || daemon_attempted {
         Some(config::Config::load_for(&context.env)?)
     } else if wrappers_above(context.env.var_os(KACHE_ACTIVE_ENV).as_deref()).is_none() {
         use invocation::execution::Attempt;
@@ -1737,6 +1746,7 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
         )? {
             Attempt::Completed(exit) => std::process::exit(exit),
             Attempt::Lost => lost = true,
+            Attempt::HandedBack => handed_back = true,
             // Upstream #1867: a request this process cannot hand off (its
             // streams, or the daemon's peer check) is not helped by a start.
             Attempt::LocalOnly => local_only = true,
@@ -1749,6 +1759,7 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
         // (Windows declines every hand-off). Updates restart the daemon.
         if !lost
             && !local_only
+            && !handed_back
             && !cfg!(test)
             && !config.disabled
             && daemon::is_running(&config).is_ok_and(|running| !running)
@@ -1762,7 +1773,10 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
                 )? {
                     Attempt::Completed(exit) => std::process::exit(exit),
                     Attempt::Lost => lost = true,
-                    Attempt::Declined | Attempt::Unavailable | Attempt::LocalOnly => {}
+                    Attempt::Declined
+                    | Attempt::Unavailable
+                    | Attempt::LocalOnly
+                    | Attempt::HandedBack => {}
                 },
                 Err(error) => tracing::debug!(%error, "compiler daemon did not start"),
             }

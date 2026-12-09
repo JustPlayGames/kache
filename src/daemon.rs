@@ -28,6 +28,9 @@ mod execution;
 #[cfg(windows)]
 #[path = "daemon_execution_windows.rs"]
 mod execution;
+#[cfg(any(unix, windows))]
+#[path = "daemon_execution_policy.rs"]
+mod execution_policy;
 #[cfg(any(windows, test))]
 #[path = "daemon_image.rs"]
 mod image;
@@ -278,6 +281,9 @@ const STATS_STORE_WAIT: Duration = Duration::from_millis(500);
 /// answer here means something is wrong rather than busy.
 const STATS_REFETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const DAEMON_COORD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// How long shutdown waits for a heartbeat beat in progress (its state write
+/// can wait on a saturated disk) before it goes on without it.
+const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the daemon re-checks its config file for changes. On a change it
 /// schedules a graceful restart so the new config (e.g. `local_max_size`) takes
@@ -326,6 +332,12 @@ struct DaemonCoordState {
     control_version: Option<u32>,
 }
 
+impl DaemonCoordState {
+    fn belongs_to(&self, pid: u32, build_epoch: u64) -> bool {
+        self.pid == pid && self.build_epoch == build_epoch
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DaemonCoordFile {
     control_version: Option<u32>,
@@ -344,15 +356,33 @@ impl DaemonCoordFile {
         }
     }
 
-    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
-        let state = DaemonCoordState {
+    fn state(&self, phase: DaemonPhase) -> DaemonCoordState {
+        DaemonCoordState {
             pid: self.pid,
             build_epoch: self.build_epoch,
             phase,
             updated_at_ms: unix_time_ms(),
             control_version: self.control_version,
-        };
-        write_json_atomically(&self.path, &state)
+        }
+    }
+
+    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
+        write_json_atomically(&self.path, &self.state(phase))
+    }
+
+    fn refresh_ready(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.state(DaemonPhase::Ready))?;
+        // A blocking beat can start after the shutdown wait expires. Check
+        // ownership under the same lock as cleanup and successor publication.
+        kunobi_daemon::RecordSlot::new(&self.path).replace_if(&bytes, |current| {
+            current
+                .and_then(|record| serde_json::from_slice::<DaemonCoordState>(record).ok())
+                .is_some_and(|state| {
+                    state.belongs_to(self.pid, self.build_epoch)
+                        && state.phase == DaemonPhase::Ready
+                })
+        })?;
+        Ok(())
     }
 }
 
@@ -379,6 +409,12 @@ impl SocketCleanupGuard {
             Ok(Self {})
         }
     }
+
+    /// Remove the socket file now, where the platform has one (Unix): the
+    /// guard goes here rather than at the end of the scope. Windows has no
+    /// file to remove, and clippy refuses `drop` on its empty guard
+    /// (`drop_non_drop`).
+    fn release(self) {}
 }
 
 /// The socket file this daemon bound, by its filesystem identity.
@@ -454,13 +490,10 @@ impl DaemonCoordGuard {
 
 impl Drop for DaemonCoordGuard {
     fn drop(&mut self) {
-        if let Ok(bytes) = std::fs::read(&self.path)
-            && serde_json::from_slice::<DaemonCoordState>(&bytes).is_ok_and(|state| {
-                state.pid == std::process::id() && state.build_epoch == build_epoch()
-            })
-        {
-            let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if_matches(&bytes);
-        }
+        let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if(|bytes| {
+            serde_json::from_slice::<DaemonCoordState>(bytes)
+                .is_ok_and(|state| state.belongs_to(std::process::id(), build_epoch()))
+        });
     }
 }
 
@@ -528,6 +561,61 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
     kunobi_daemon::RecordSlot::new(path).replace(&serde_json::to_vec(value)?)?;
     Ok(())
+}
+
+/// What one heartbeat beat's file work found.
+enum Beat {
+    /// The socket path no longer leads to this daemon.
+    SocketLost,
+    /// The state record was written, or failed to be.
+    Written(Result<()>),
+}
+
+/// Why [`run_heartbeat`] returned.
+#[derive(Debug, PartialEq, Eq)]
+enum HeartbeatEnd {
+    /// Shutdown asked it to stop.
+    Stopped,
+    SocketLost,
+    /// The process that owns the daemon (this pid) has ended.
+    OwnerGone(u32),
+}
+
+/// The daemon's heartbeat: every `period`, unless `owner_gone` names an
+/// owner that ended, runs `beat` and stops on a lost socket or when `stop`
+/// is notified. A beat in progress finishes before a stop takes effect.
+///
+/// `beat` runs on the blocking pool, never on a runtime worker: its state
+/// write fsyncs, and under a saturated disk an fsync waits seconds for the
+/// filesystem's journal. A worker held that long, when it was the last to
+/// poll the I/O and timer driver, stalls every task of the daemon (sockets,
+/// hand-offs, timers): the "answered late" warnings, with one runtime worker
+/// in `jbd2_log_wait_commit` during them (KACHE-1205W, 2026-12-05).
+async fn run_heartbeat(
+    period: Duration,
+    stop: Arc<Notify>,
+    owner_gone: impl Fn() -> Option<u32>,
+    beat: impl Fn() -> Beat + Clone + Send + 'static,
+) -> HeartbeatEnd {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.notified() => return HeartbeatEnd::Stopped,
+            _ = interval.tick() => {}
+        }
+        if let Some(pid) = owner_gone() {
+            return HeartbeatEnd::OwnerGone(pid);
+        }
+        match tokio::task::spawn_blocking(beat.clone()).await {
+            Ok(Beat::SocketLost) => return HeartbeatEnd::SocketLost,
+            Ok(Beat::Written(Ok(()))) => {}
+            Ok(Beat::Written(Err(e))) => tracing::debug!("daemon coordinator heartbeat failed: {e}"),
+            Err(e) => tracing::warn!("daemon coordinator heartbeat beat failed: {e}"),
+        }
+    }
 }
 
 fn read_daemon_state(socket_path: &Path) -> Option<DaemonCoordState> {
@@ -2897,7 +2985,7 @@ impl Daemon {
             }
         }
         tracing::debug!("shared store busy for {wait:?}; reading through a private connection");
-        f(&Store::open_read_only(&self.config)?)
+        f(&Store::open_live_read_only(&self.config)?)
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -8426,11 +8514,13 @@ fn run_daemon_runtime(
     server: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     let result = runtime.block_on(server);
+    let mut steps = ShutdownSteps::start();
     // The server has already drained handlers and durable uploads. Aborting
     // GC or migration does not cancel its spawn_blocking work: dropping the
     // runtime would wait forever and keep the daemon run lock held. This is
     // the foreground daemon's exit path; the process ends after we return.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    steps.done("runtime shutdown");
     result
 }
 
@@ -8622,10 +8712,11 @@ pub(crate) async fn drain_publications_then_close_uploads(
         tracing::warn!("{warning}");
     }
     // Graceful shutdown: drop the daemon's sender to close the unbounded buffer.
-    // The caller then gives the entire enqueue + worker drain one shared 30s
-    // budget. The enqueue task itself can block on a full worker channel during
-    // an outage, so awaiting it outside that deadline would make restart
-    // unbounded even though every queued job is already durable on disk.
+    // The caller then gives the entire enqueue + worker drain one shared 8 s
+    // budget (`UPLOAD_PIPELINE_DRAIN_TIMEOUT`). The enqueue task itself can
+    // block on a full worker channel during an outage, so awaiting it outside
+    // that deadline would make restart unbounded even though every queued job
+    // is already durable on disk.
     daemon.close_upload_queue();
 }
 
@@ -8690,7 +8781,7 @@ async fn server_main(
         tracing::info!("another daemon owns the endpoint");
         return Ok(());
     };
-    let _socket_guard = SocketCleanupGuard::new(&socket_path)?;
+    let socket_guard = SocketCleanupGuard::new(&socket_path)?;
     let bound_socket = BoundSocket::capture(&socket_path)?;
     let daemon_owner = owner::DaemonOwner::from_env();
     if let Some(owner) = &daemon_owner {
@@ -9143,35 +9234,44 @@ async fn server_main(
     }
     let heartbeat_coord = coord.clone();
     let heartbeat_lifecycle = Arc::clone(&lifecycle);
+    // Shutdown stops the heartbeat with this and waits for its beat to end
+    // (up to HEARTBEAT_STOP_TIMEOUT) rather than aborting it. A beat that
+    // outlives the wait can only refresh a Ready record this daemon owns
+    // (refresh_ready), never put one back after the coordinator guard removed it.
+    let heartbeat_stop = Arc::new(Notify::new());
+    let heartbeat_stopped = Arc::clone(&heartbeat_stop);
+    let heartbeat_socket = bound_socket.clone();
+    let heartbeat = run_heartbeat(
+        DAEMON_COORD_HEARTBEAT_INTERVAL,
+        heartbeat_stopped,
+        move || daemon_owner.as_ref().filter(|owner| owner.is_gone()).map(|owner| owner.pid()),
+        move || {
+            // A lost socket ends the daemon first. refresh_ready only refreshes
+            // this daemon's own Ready record and never recreates a removed
+            // runtime directory, so the beat cannot notice the loss itself.
+            if heartbeat_socket.is_lost() {
+                return Beat::SocketLost;
+            }
+            Beat::Written(heartbeat_coord.refresh_ready())
+        },
+    );
     let heartbeat_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(DAEMON_COORD_HEARTBEAT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            // Before the state write, which would recreate a removed runtime
-            // directory.
-            if bound_socket.is_lost() {
+        match heartbeat.await {
+            HeartbeatEnd::SocketLost => {
                 tracing::warn!(
                     "daemon socket {} was removed or replaced, so nothing can reach this \
                      daemon; shutting down",
                     bound_socket.path.display()
                 );
                 heartbeat_lifecycle.start_drain();
-                break;
             }
-            if let Some(owner) = daemon_owner.as_ref().filter(|owner| owner.is_gone()) {
+            HeartbeatEnd::OwnerGone(pid) => {
                 tracing::warn!(
-                    "process {} that owns this daemon ({}) has ended; shutting down",
-                    owner.pid(),
-                    OWNER_PID_ENV
+                    "process {pid} that owns this daemon ({OWNER_PID_ENV}) has ended; shutting down"
                 );
                 heartbeat_lifecycle.start_drain();
-                break;
             }
-            if let Err(e) = heartbeat_coord.write_phase(DaemonPhase::Ready) {
-                tracing::debug!("daemon coordinator heartbeat failed: {e}");
-            }
+            HeartbeatEnd::Stopped => {}
         }
     });
 
@@ -9220,6 +9320,10 @@ async fn server_main(
         shutdown_signal(),
     )
     .await;
+    // The rest of shutdown takes seconds to a minute; clients arriving
+    // meanwhile are told at once, as the drain told them.
+    let late_connections = close_late_connections(listener);
+    let mut steps = ShutdownSteps::start();
 
     gc_handle.abort();
     free_space_handle.abort();
@@ -9234,6 +9338,7 @@ async fn server_main(
     for handle in producers.into_iter().flatten() {
         let _ = handle.await;
     }
+    steps.done("producers stop");
     if daemon
         .finish_prefetch_shutdown(PREFETCH_SHUTDOWN_TIMEOUT)
         .await
@@ -9242,17 +9347,29 @@ async fn server_main(
             "prefetch drain incomplete; async tasks joined, blocking imports may still finish"
         );
     }
-    heartbeat_handle.abort();
+    steps.done("prefetch drain");
+    heartbeat_stop.notify_one();
+    if tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, heartbeat_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the heartbeat's state write did not finish in time; shutting down anyway");
+    }
     config_watch_handle.abort();
     hash_rows_handle.abort();
     daemon.flush_file_hash_records();
+    steps.done("hash flush");
     hit_stamps_handle.abort();
     refresh_handle.abort();
     daemon.flush_hit_stamps();
+    steps.done("hit-stamp flush");
     daemon.flush_remote_puts();
+    steps.done("remote-put flush");
     daemon.flush_handed_rows();
+    steps.done("handed-row flush");
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;
+    steps.done("publication drain");
     drop(daemon);
     if drain_upload_pipeline(
         enqueue_handle,
@@ -9263,19 +9380,80 @@ async fn server_main(
     {
         tracing::warn!("upload drain timeout, aborting remaining upload tasks");
     }
+    steps.done("upload drain");
 
     // Handlers and uploads are done, so the index is as idle as this daemon
     // will see it. Quiet rules only: a contended index yields at once, and a
     // large store or live index is skipped, so shutdown stays short.
     if config.index_auto_compact {
         crate::maintenance::run_at_shutdown(config.clone()).await;
+        steps.done("compaction");
     }
 
     control.finish().await;
-    // Socket file is cleaned up by `_socket_guard` (Drop).
+    // The socket file goes first, then the listener, as before.
+    socket_guard.release();
+    late_connections.abort();
+    let _ = late_connections.await;
+    steps.done("control and socket release");
     log_index_pool();
     tracing::info!("daemon stopped");
     Ok(())
+}
+
+/// Times each step of shutdown after the accept loop's drain, one info line
+/// per step with the milliseconds since the step before (the first: since the
+/// drain ended), so a slow stop's journal shows which step held it.
+struct ShutdownSteps {
+    since: Instant,
+}
+
+impl ShutdownSteps {
+    fn start() -> Self {
+        Self {
+            since: Instant::now(),
+        }
+    }
+
+    fn done(&mut self, step: &'static str) {
+        let now = Instant::now();
+        let ms = now.duration_since(self.since).as_millis() as u64;
+        tracing::info!(step, ms, "shutdown step done");
+        self.since = now;
+    }
+}
+
+/// Accept and close each connection that reaches `listener` until the task
+/// is aborted, which drops the listener.
+///
+/// Shutdown runs it from the end of the accept loop's drain until the socket
+/// goes. Before it nothing accepted in that time (the prefetch, publish and
+/// upload drains, the flushes, the index's compaction: up to 35 s where the
+/// build machine's log stamps it, at least 68 s and 43 s in two others), so a
+/// client that connected waited in the listen backlog for an answer that
+/// could not come: a compile hand-off its 5 s, a HashFiles request its
+/// 3 s. A closed connection sends it on at once, a compile to the local
+/// engine, as the drain does.
+fn close_late_connections(listener: TokioListener) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut failures: u32 = 0;
+        loop {
+            match listener.accept().await {
+                Ok(stream) => {
+                    failures = 0;
+                    drop(stream);
+                }
+                Err(error) => {
+                    // A failing accept pauses as the accept loop's does, and
+                    // never spins.
+                    failures = failures.saturating_add(1);
+                    let pause = accept_backoff(&error, failures)
+                        .unwrap_or(Duration::from_millis(10));
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+    })
 }
 
 /// Drain the enqueue task and workers under one deadline. Returns true when
@@ -9374,9 +9552,18 @@ fn accept_error_logged(failures: u32) -> bool {
     failures.is_power_of_two()
 }
 
-/// `kache daemon restart` waits 35s for this process to drop the run lock.
-/// Handler drain, prefetch shutdown, upload drain, and runtime shutdown are
-/// that wait. A compile whose remote op is still running is already a miss.
+/// How long shutdown waits for prefetch downloads and their imports after the
+/// compile and handler drains. Who waits for the whole stop: `kache daemon
+/// restart` and `kache daemon stop` wait up to [`SERVICE_STOP_TIMEOUT`] for
+/// the run lock; a start that replaces an outdated daemon (`kache daemon
+/// start`, a compile starting the daemon) waits 35 s
+/// (`lifecycle_client::ensure_with_lock`). With no compiles in flight, the
+/// bounded steps (handler drain 12 s, prefetch shutdown 5 s, upload drain
+/// 8 s, runtime shutdown 1 s) fit in that 35 s; the publication drain (no
+/// fixed bound while it progresses, 10 s once it stalls) and the index's
+/// quiet compaction do not have to, and a start that outlasts the 35 s
+/// reports a timeout instead of waiting on. A compile whose remote op is
+/// still running is already a miss.
 const PREFETCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(12);
 const UPLOAD_PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -9401,8 +9588,10 @@ const HANDLER_ABORT_JOIN_GRACE: Duration = Duration::from_millis(200);
 pub(crate) const COMPILE_DRAIN_BOUND: Duration = Duration::from_secs(600);
 
 /// The stop timeout the daemon's service needs: [`COMPILE_DRAIN_BOUND`], plus
-/// what shutdown does after the handlers (prefetch 5 s, uploads 30 s, the
-/// index's quiet compaction) and a margin.
+/// what shutdown does after the handlers (prefetch 5 s, the publication
+/// drain, which runs while it progresses and stops after a 10 s stall,
+/// uploads 8 s, the index's quiet compaction, runtime shutdown 1 s) and a
+/// margin.
 pub(crate) const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(720);
 
 /// Overall budget a `RemoteCheck` waits behind another task's in-flight
@@ -9674,7 +9863,13 @@ fn spawn_free_space_watch(daemon: Arc<Daemon>, period: Duration) -> tokio::task:
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if daemon.any_store_low_on_disk() {
+            // statvfs and a stat of each shard's index: off the runtime, as
+            // the heartbeat's file work is.
+            let watched = Arc::clone(&daemon);
+            if tokio::task::spawn_blocking(move || watched.any_store_low_on_disk())
+                .await
+                .unwrap_or(false)
+            {
                 daemon.handle_gc_hint();
             }
         }
@@ -11478,6 +11673,45 @@ pub fn send_prediction_rows(
     send_request_fire_and_forget(socket_path, &req).is_ok()
 }
 
+/// How long a client waits for the daemon's HashFiles answer before it
+/// hashes the files itself.
+const HASH_FILES_TIMEOUT: Duration = Duration::from_secs(3);
+
+// A wait a test sets for its own thread's HashFiles client, so that a
+// roundtrip test checks the answer, not how fast a loaded machine gives it.
+#[cfg(test)]
+thread_local! {
+    static FORCED_HASH_FILES_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's HashFiles wait until it is dropped.
+#[cfg(test)]
+pub(crate) struct ForcedHashFilesTimeout(Option<Duration>);
+
+#[cfg(test)]
+impl ForcedHashFilesTimeout {
+    pub(crate) fn set(wait: Duration) -> Self {
+        Self(FORCED_HASH_FILES_TIMEOUT.with(|forced| forced.replace(Some(wait))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedHashFilesTimeout {
+    fn drop(&mut self) {
+        FORCED_HASH_FILES_TIMEOUT.with(|forced| forced.set(self.0));
+    }
+}
+
+/// [`HASH_FILES_TIMEOUT`], or the wait this thread's test set.
+fn hash_files_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = FORCED_HASH_FILES_TIMEOUT.with(std::cell::Cell::get) {
+        return wait;
+    }
+    HASH_FILES_TIMEOUT
+}
+
 pub fn send_hash_files_request(
     socket_path: &Path,
     files: Vec<HashFileRequest>,
@@ -11497,7 +11731,7 @@ pub fn send_hash_files_request(
         );
     }
     let req = Request::HashFiles(HashFilesRequest { files });
-    let resp_str = send_request_with_timeout(socket_path, &req, std::time::Duration::from_secs(3))?;
+    let resp_str = send_request_with_timeout(socket_path, &req, hash_files_timeout())?;
     hash_files_results_from_response_line(&resp_str)
 }
 
@@ -11750,7 +11984,7 @@ pub(crate) fn seed_new_target(
     } else if seeded.unreached > 0 {
         let line = format!(
             "not seeding {}: the {} units its donor could give were built by another kache \
-             ({} blobs this one stored or hit)",
+             ({} of the blobs it asked about this one stored or hit)",
             target.target_dir.display(),
             seeded.unreached,
             reached.len()
@@ -12165,9 +12399,16 @@ pub fn is_running(config: &Config) -> Result<bool> {
     daemon_run_lock_is_held(&config.socket_path())
 }
 
-/// Best-effort restart for stale-daemon detection from stats polling.
-/// This path is intentionally outside build hot paths, so a short bounded wait
-/// is acceptable to keep monitor/status output current.
+/// Best-effort replacement of a daemon older than this client: for the
+/// stats, monitor, telemetry and GC requests when the daemon's reply names an
+/// older release, and for `kache doctor --fix`. No compile takes this path.
+/// It is a forced [`restart`], so it waits as long as one: up to
+/// [`SERVICE_STOP_TIMEOUT`] (720 s) for the old daemon's drain, which lets
+/// the compiles it was handed finish, plus up to `DAEMON_START_TIMEOUT` (8 s)
+/// each to take the start lock, to prepare, and to start and verify the
+/// replacement after that drain (Kache's replacement is exclusive: it has no
+/// retire step, whose own drain budget would add more). With nothing in
+/// flight it takes seconds.
 pub(crate) fn restart_daemon_for_stale_client(config: &Config) -> Result<bool> {
     // Keep service-managed daemons under their manager after an upgrade.
     // A protocol shutdown followed by a direct spawn leaves launchd/systemd

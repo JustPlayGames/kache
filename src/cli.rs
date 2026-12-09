@@ -1388,16 +1388,21 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
 /// One store whose cap equals that budget says `20% of <disk>, floor 10.0 GiB,
 /// cap 100.0 GiB`, or `default; disk size unknown` when the probe failed. Any
 /// other cap, and a summary that covers more than one store, stays unlabeled.
-fn cache_limit_note(store_count: usize, max_size: u64, filesystem_bytes: Option<u64>) -> String {
+fn cache_limit_note(
+    store_count: usize,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
     if store_count > 1 {
         return String::new();
     }
-    let derived = crate::config::disk_share_budget(filesystem_bytes);
+    let derived = crate::config::disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return String::new();
     }
     match filesystem_bytes.filter(|&bytes| bytes > 0) {
-        Some(total) => format!(" ({})", crate::config::disk_share_note(total)),
+        Some(total) => format!(" ({})", crate::config::disk_share_note_with(total, share)),
         None => " (default; disk size unknown)".to_string(),
     }
 }
@@ -1408,6 +1413,7 @@ fn cache_rows(snap: &StatsSnapshot, config: &Config) -> Vec<StatsRow> {
         snap.stores.len(),
         snap.max_size,
         crate::cache_fs::probe(&config.cache_dir).total_bytes,
+        config.max_share,
     );
     let mut rows = vec![
         (
@@ -4562,6 +4568,7 @@ fn shard_store_lines(config: &Config) -> Vec<String> {
                 &store,
                 shard.max_size,
                 crate::volume_gc::filesystem_bytes(&shard.cache_dir),
+                shard.max_share,
             )?
         ))
     })
@@ -4679,11 +4686,16 @@ fn human_gc_output(json: bool) -> bool {
     !json
 }
 
-fn gc_store_usage(store: &Store, max_size: u64, filesystem_bytes: Option<u64>) -> Result<String> {
+fn gc_store_usage(
+    store: &Store,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> Result<String> {
     Ok(format!(
         "{} / {} · {}",
         ByteSize(store.physical_size()?),
-        crate::config::describe_max_size(max_size, filesystem_bytes),
+        crate::config::describe_max_size_with(max_size, filesystem_bytes, share),
         term::counted(store.entry_count()? as u64, "entry", "entries")
     ))
 }
@@ -4968,6 +4980,7 @@ pub fn gc(
             &store,
             config.max_size,
             crate::cache_fs::probe(&config.cache_dir).total_bytes,
+            config.max_share,
         )?
     );
     for line in shard_store_lines(config) {
@@ -5619,6 +5632,9 @@ struct UnitCleanRow {
     path: String,
     workspace: String,
     plan: crate::target_liveness::Plan,
+    /// Units of dependency versions the workspace's `Cargo.lock` no longer
+    /// lists, and units built on them ([`crate::unit_outdated`]).
+    outdated: crate::unit_prune::Pruned,
     removed: crate::unit_prune::Pruned,
 }
 
@@ -5677,7 +5693,28 @@ fn render_unit_plan(path: &str, plan: &crate::target_liveness::Plan) -> String {
     }
 }
 
-/// Remove only units excluded by an intact receipt for the recorded Cargo command.
+/// Whether a confirmed clean removes `root`'s outdated units: some were
+/// found, and the target is still the one recorded.
+fn outdated_cleanup_ready(
+    root: &crate::store::TrackedTargetRoot,
+    outdated: &crate::unit_prune::Pruned,
+) -> bool {
+    outdated.units > 0 && unit_target_intact(root)
+}
+
+/// What the outdated-unit check found in one target, `None` when nothing.
+fn render_outdated_units(path: &str, outdated: &crate::unit_prune::Pruned) -> Option<String> {
+    (outdated.units > 0).then(|| {
+        format!(
+            "{path}: {} ({}) of dependency versions Cargo.lock no longer lists",
+            term::counted(outdated.units as u64, "outdated unit", "outdated units"),
+            ByteSize(outdated.bytes)
+        )
+    })
+}
+
+/// Remove units excluded by an intact receipt for the recorded Cargo command,
+/// and units of dependency versions the workspace's lockfile no longer lists.
 pub(crate) fn clean_units(
     config: &Config,
     path: Option<std::path::PathBuf>,
@@ -5712,10 +5749,14 @@ fn clean_units_with_output(
             path: root.path.display().to_string(),
             workspace: root.workspace_root.display().to_string(),
             plan: crate::target_liveness::preview(config, &root.path, &root.workspace_root),
+            outdated: crate::unit_outdated::preview(&root.path, &root.workspace_root),
             removed: Default::default(),
         })
         .collect();
-    let units: usize = rows.iter().map(|row| row.plan.units).sum();
+    let units: usize = rows
+        .iter()
+        .map(|row| row.plan.units + row.outdated.units)
+        .sum();
     let preview = unit_preview(dry_run, yes, json);
     if !json {
         if rows.is_empty() {
@@ -5723,6 +5764,9 @@ fn clean_units_with_output(
         }
         for row in &rows {
             human_output(render_unit_plan(&row.path, &row.plan));
+            if let Some(line) = render_outdated_units(&row.path, &row.outdated) {
+                human_output(line);
+            }
         }
     }
     let answer = if unit_cleanup_needs_confirmation(preview, units) {
@@ -5745,6 +5789,16 @@ fn clean_units_with_output(
                     None,
                     std::time::SystemTime::now(),
                 )?;
+            }
+            // After the receipt's cleanup, which checks the target is as it
+            // recorded it.
+            if outdated_cleanup_ready(root, &row.outdated) {
+                row.removed = row.removed
+                    + crate::unit_outdated::prune(
+                        &config.cache_dir,
+                        &root.path,
+                        &root.workspace_root,
+                    );
             }
         }
     }
@@ -8236,10 +8290,26 @@ pub fn repair_build_scripts(target: &std::path::Path) -> Result<()> {
         );
         Ok(())
     }
-    #[cfg(not(unix))]
+    // No in-place repair here: a launcher a power loss emptied goes, and
+    // Cargo compiles its script again.
+    #[cfg(windows)]
+    {
+        anyhow::ensure!(
+            target.join("CACHEDIR.TAG").is_file(),
+            "{} is not a Cargo target directory (no CACHEDIR.TAG)",
+            target.display()
+        );
+        let removed = crate::build_script::remove_emptied_launchers(target)?;
+        println!(
+            "Removed {removed} emptied build-script launcher files in {}. Rerun Cargo: it compiles their scripts again.",
+            target.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = target;
-        anyhow::bail!("build-script runtime pin repair is only supported on Linux and macOS")
+        anyhow::bail!("build-script launcher repair is only supported on Linux, macOS and Windows")
     }
 }
 

@@ -1631,6 +1631,55 @@ async fn connection_handler_drain_aborts_silent_handler_at_deadline() {
     assert!(handlers.is_empty(), "aborted handlers must still be joined");
 }
 
+/// After the accept loop's drain, shutdown goes on for seconds to a minute
+/// (prefetch, publish and upload drains, flushes that block the runtime's
+/// own thread, compaction). A client connecting then must be closed at once,
+/// not left in the listen backlog to wait out its timeout; once shutdown
+/// lets go, the listener is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_connections_are_closed_until_shutdown_lets_go() {
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("daemon.sock");
+    let closing = close_late_connections(bind_listener(&socket_path));
+
+    let (told, heard) = mpsc::channel();
+    let client_socket = socket_path.clone();
+    tokio::spawn(async move {
+        let mut stream = connect_stream(&client_socket).await;
+        let answer = tokio::time::timeout(HANG_GUARD, async {
+            let _ = stream.write_all(b"{\"Health\":null}\n").await;
+            let mut byte = [0; 1];
+            stream.read(&mut byte).await
+        })
+        .await;
+        // A reset (the request unread) is a close too.
+        let _ = told.send(answer.map(|read| read.unwrap_or(0)));
+    });
+    // The rest of shutdown, stalled on this thread as a flush stalls it.
+    let answer = heard
+        .recv_timeout(HANG_GUARD + Duration::from_secs(5))
+        .expect("the late client finished");
+    assert_eq!(
+        answer.expect("a late client waited for an answer that could not come"),
+        0,
+        "a late client is closed without an answer"
+    );
+
+    closing.abort();
+    assert!(
+        closing.await.unwrap_err().is_cancelled(),
+        "the closing task runs until shutdown aborts it"
+    );
+    assert!(
+        TokioStream::connect(socket_name(&socket_path).unwrap())
+            .await
+            .is_err(),
+        "the listener is dropped with the closing task"
+    );
+}
+
 #[tokio::test]
 async fn connection_handler_observation_distinguishes_panics_from_cancellation() {
     assert!(
@@ -1891,6 +1940,8 @@ pub(super) fn test_config(dir: &Path) -> Config {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -2445,6 +2496,116 @@ fn server_main_binds_socket_and_handles_shutdown() {
     });
 }
 
+/// Each step of shutdown after the drain logs one timing line, in the order
+/// it runs, the runtime's own shutdown after "daemon stopped", so a slow
+/// stop's journal shows which step held it.
+#[test]
+fn shutdown_logs_one_timing_line_per_step_in_order() {
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.daemon_idle_timeout_secs = 0;
+    config.prefetch_enabled = false;
+    config.index_auto_compact = true;
+    let socket_path = config.socket_path();
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || Capture(Arc::clone(&writer)))
+        .finish();
+    let provenance = crate::config::config_file_provenance_at(dir.path().join("config.toml"));
+    let server_config = config.clone();
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    // On a thread of its own, as the daemon runs it: `block_on` polls
+    // server_main on that thread, where the subscriber is, and the runtime
+    // shuts down there too. A daemon that never stops fails the wait below
+    // instead of hanging the test.
+    std::thread::spawn(move || {
+        let result = tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            run_daemon_runtime(
+                runtime,
+                server_main(
+                    &server_config,
+                    &provenance,
+                    DaemonCoordFile::for_socket(&server_config.socket_path()),
+                    None,
+                    PathBuf::from("Cargo.lock"),
+                    DaemonCapacity::discover(server_config.daemon_execution_concurrency),
+                ),
+            )
+        });
+        let _ = stopped_tx.send(result);
+    });
+    let ready = kunobi_daemon::readiness::wait_until(Instant::now() + HANG_GUARD, |deadline| {
+        lifecycle_client::current_socket(&socket_path, deadline)
+    })
+    .map(|proof| proof.is_some());
+    assert!(
+        matches!(ready, Ok(true)),
+        "server_main must bind its configured socket: {ready:?}"
+    );
+    send_shutdown_request(&config).expect("the shutdown request was sent");
+    let result = stopped_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("server_main stops after a shutdown request");
+    assert!(
+        result.is_ok(),
+        "server_main should exit cleanly: {result:?}"
+    );
+
+    let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let steps: Vec<&str> = log
+        .lines()
+        .filter_map(|line| {
+            if line.contains("daemon stopped") {
+                return Some("daemon stopped");
+            }
+            let fields = line.split_once("shutdown step done ")?.1;
+            let step = fields.strip_prefix("step=\"")?.split_once('"')?;
+            let ms = step.1.trim().strip_prefix("ms=")?;
+            assert!(
+                ms.parse::<u64>().is_ok(),
+                "each step line says its milliseconds: {line}"
+            );
+            Some(step.0)
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "producers stop",
+            "prefetch drain",
+            "hash flush",
+            "hit-stamp flush",
+            "remote-put flush",
+            "handed-row flush",
+            "publication drain",
+            "upload drain",
+            "compaction",
+            "control and socket release",
+            "daemon stopped",
+            "runtime shutdown",
+        ],
+        "one line per step, in shutdown's order:\n{log}"
+    );
+}
+
 /// A daemon nobody can reach any more stops instead of running for good: the
 /// suite's leaked daemons were ones whose test removed the temporary runtime
 /// directory without stopping them.
@@ -2864,6 +3025,34 @@ fn coordinator_cleanup_removes_only_this_process_and_build() {
             );
         }
     }
+}
+
+#[test]
+fn coordinator_heartbeat_refreshes_only_its_own_ready_record() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let coord = DaemonCoordFile::for_socket(&socket);
+    let mut ready = coord.state(DaemonPhase::Ready);
+    ready.updated_at_ms = 1;
+    write_json_atomically(&coord.path, &ready).unwrap();
+    coord.refresh_ready().unwrap();
+    assert!(read_daemon_state(&socket).unwrap().updated_at_ms > 1);
+
+    let mut other_pid = ready.clone();
+    other_pid.pid = ready.pid.wrapping_add(1);
+    let mut other_build = ready.clone();
+    other_build.build_epoch = ready.build_epoch.wrapping_add(1);
+    let mut starting = ready;
+    starting.phase = DaemonPhase::Starting;
+    for record in [other_pid, other_build, starting] {
+        write_json_atomically(&coord.path, &record).unwrap();
+        coord.refresh_ready().unwrap();
+        assert_eq!(read_daemon_state(&socket).unwrap(), record);
+    }
+
+    drop(DaemonCoordGuard::new(coord.path.clone()));
+    coord.refresh_ready().unwrap();
+    assert!(!coord.path.exists());
 }
 
 #[test]
@@ -4388,8 +4577,9 @@ fn hold_in_target_dir(store: &Store, dir: &std::path::Path, key: &str) {
 }
 
 /// Bytes target directories hold are not pressure: a hint sweeps, finds
-/// them held, evicts nothing else, and leaves no backoff to wait out
-/// (#1206). It used to evict every other entry and back off.
+/// them held and evicts nothing else (#1206; it used to evict every other
+/// entry). Having freed nothing while the store stays over the trigger, it
+/// backs off (tasty.119), with the held bytes on record.
 #[test]
 fn a_gc_hint_leaves_bytes_held_by_target_directories_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -4410,8 +4600,8 @@ fn a_gc_hint_leaves_bytes_held_by_target_directories_alone() {
     assert_eq!(stats.entries_evicted, 0);
     assert_eq!(
         crate::wrapper::auto_gc_backoff_interval_for_test(dir.path()),
-        Some(0),
-        "the held bytes are on record, with nothing to back off from"
+        Some(600),
+        "the held bytes are on record, and a sweep that freed nothing backs off"
     );
     assert!(!crate::wrapper::auto_gc_sweep_due(
         &config,
@@ -4623,8 +4813,8 @@ fn size_pressure_sweeps_each_shard_with_its_own_budget_and_backoff() {
     assert!(held.contains("evictable") && held.contains("held_0"));
     assert_eq!(
         crate::wrapper::auto_gc_backoff_interval_for_test(&held_config.cache_dir),
-        Some(0),
-        "the shard's held bytes are on record in the shard"
+        Some(600),
+        "the shard's held bytes and its backoff are on record in the shard"
     );
     assert_eq!(
         crate::wrapper::auto_gc_backoff_interval_for_test(&config.cache_dir),
@@ -6684,8 +6874,11 @@ async fn send_hash_files_request_client_roundtrip() {
         "a live named pipe has no socket file at its logical daemon path"
     );
     let daemon = Arc::new(Daemon::new(config.clone()));
+    // The client's 3 s and this server's wait bound a hang only: the
+    // daemon's first HashFiles opens a fresh index, which a loaded machine
+    // stretches past seconds.
     let server = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_GUARD, async {
             let stream = listener.accept().await.expect("accept");
             let _ = handle_connection(stream, &daemon, &Arc::new(Lifecycle::default())).await;
         })
@@ -6694,10 +6887,13 @@ async fn send_hash_files_request_client_roundtrip() {
     });
 
     let sp = socket_path.clone();
-    let results = tokio::task::spawn_blocking(move || send_hash_files_request(&sp, vec![req]))
-        .await
-        .unwrap()
-        .expect("send_hash_files_request should succeed");
+    let results = tokio::task::spawn_blocking(move || {
+        let _wait = ForcedHashFilesTimeout::set(HANG_GUARD);
+        send_hash_files_request(&sp, vec![req])
+    })
+    .await
+    .unwrap()
+    .expect("send_hash_files_request should succeed");
     server.await.unwrap();
 
     assert_eq!(results.len(), 1);
@@ -11481,13 +11677,12 @@ async fn shutdown_prefetch_drains_started_child_before_summary_and_rejects_queue
         !*daemon.prefetch_cancel.borrow(),
         "shutdown is not adaptive cancellation"
     );
+    // The drain waits for the started child to extract and import what it
+    // got, real disk and SQLite work that a loaded machine stretches past
+    // seconds: its bound only turns a hang into a failure.
     let draining = tokio::spawn({
         let daemon = daemon.clone();
-        async move {
-            daemon
-                .finish_prefetch_shutdown(Duration::from_secs(2))
-                .await
-        }
+        async move { daemon.finish_prefetch_shutdown(HANG_GUARD).await }
     });
     tokio::task::yield_now().await;
     assert!(!draining.is_finished());
@@ -11593,11 +11788,10 @@ async fn prefetch_receipt_skipped_claim_records_no_backend_get() {
         Some(1)
     );
     backend.release_v3_get.add_permits(1);
-    assert!(
-        !daemon
-            .finish_prefetch_shutdown(Duration::from_secs(2))
-            .await
-    );
+    // The drain waits for the started child to extract and import what it
+    // got, real disk and SQLite work that a loaded machine stretches past
+    // seconds: its bound only turns a hang into a failure.
+    assert!(!daemon.finish_prefetch_shutdown(HANG_GUARD).await);
     let transfers = daemon.recent_transfers.lock().unwrap();
     let skipped = transfers
         .iter()
@@ -11656,6 +11850,12 @@ async fn shutdown_prefetch_timeout_drops_and_joins_the_actual_download_child() {
             .unwrap(),
         Some(1)
     );
+    // The 5 ms drain is what this test checks, on tokio's paused clock: it
+    // moves only while nothing runs (a blocking write holds it), so a loaded
+    // machine cannot stretch the shutdown's own steps past the bound, and a
+    // drain that waits longer than it was told, or forever, fails at once.
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
     assert!(
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -11663,6 +11863,11 @@ async fn shutdown_prefetch_timeout_drops_and_joins_the_actual_download_child() {
         )
         .await
         .unwrap()
+    );
+    let drained = began.elapsed();
+    assert!(
+        drained >= Duration::from_millis(5) && drained < Duration::from_millis(50),
+        "the drain ends at its 5 ms, not at a later wait: {drained:?}"
     );
     assert!(
         daemon.downloading.read().await.is_empty(),
@@ -11917,7 +12122,10 @@ async fn shutdown_prefetch_adaptive_cancel_rejects_queued_keys_before_shutdown()
     // Both may finish; candidate three must observe the adaptive latch.
     // A wrongly admitted third GET can finish and expose its request.
     backend.release_v3_get.add_permits(keys.len());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The children still extract and import what they got, real disk and
+    // SQLite work that a loaded machine stretches past seconds: this only
+    // turns a hang into a failure. What was admitted is counted below.
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             let pending = {
                 let mut tasks = daemon.prefetch_tasks.lock().unwrap();
@@ -12559,22 +12767,34 @@ async fn identity_manifest_candidates_protect_cheap_demands_across_planning() {
             assert!(!plan.candidates.contains(&planner_key));
         }
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // How long the download, import and receipt write take is the
+        // machine's business: wait for the transfer's receipt (or the plan's
+        // cancellation) as a hang only, then decide by its outcome.
+        let ended = tokio::time::timeout(HANG_GUARD, async {
             loop {
-                if daemon
+                if let Some(event) = daemon
                     .recent_transfers
                     .lock()
                     .unwrap()
                     .back()
-                    .is_some_and(|event| event.cache_key == expensive && event.ok)
+                    .filter(|event| event.cache_key == expensive)
                 {
-                    break;
+                    return Ok(event.outcome.clone());
                 }
-                tokio::task::yield_now().await;
+                let cancelled = daemon.prefetch_stats.keys_cancelled.load(Ordering::Relaxed);
+                if cancelled > 0 {
+                    return Err(cancelled);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the expensive entry must still finish prefetching");
+        .unwrap_or_else(|_| panic!("{timing}: the expensive entry's prefetch never ended"));
+        assert_eq!(
+            ended,
+            Ok("completed".to_owned()),
+            "{timing}: the expensive entry must still finish prefetching (Err = keys cancelled)"
+        );
         assert!(Store::open(&daemon.config).unwrap().contains(&expensive));
         let origin = latest_transfer(&daemon).prefetch.unwrap();
         assert_eq!(
@@ -14724,7 +14944,7 @@ async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
         + RUNTIME_SHUTDOWN_TIMEOUT;
     assert!(
         shutdown < Duration::from_secs(35),
-        "restart waits 35s for the run lock, shutdown took {shutdown:?}"
+        "a start replacing an outdated daemon waits 35s for the run lock, shutdown took {shutdown:?}"
     );
     assert_eq!(shutdown, Duration::from_secs(12 + 5 + 8 + 1));
     assert_blocked_handler_is_abandoned_at_the_drain();
@@ -15490,11 +15710,14 @@ async fn test_demand_does_not_wait_behind_unstarted_prefetch_candidates() {
         "an unstarted prefetch candidate must not be claimed in `downloading`"
     );
 
-    // The demanded key must be served now, out of the reserved permits,
-    // rather than waiting for the stalled plan to drain. Before the fix
-    // this parked for the full 30s join budget and blew the timeout.
+    // The demanded key must be served out of the reserved permits rather
+    // than wait for the stalled plan to drain. Before the fix the check
+    // parked on the candidate's claim until the join gave up, then answered
+    // a miss. That is decided by what happened, not by how long it took: a
+    // loaded machine stretches the download and import past seconds, so the
+    // wait below only turns a hang into a failure.
     let resp = tokio::time::timeout(
-        Duration::from_secs(5),
+        HANG_GUARD,
         daemon.handle_remote_check(&RemoteCheckRequest {
             key: demanded_key.clone(),
             entry_dir: config
@@ -15515,6 +15738,28 @@ async fn test_demand_does_not_wait_behind_unstarted_prefetch_candidates() {
         resp.found,
         Some(true),
         "the demanded entry should have been downloaded"
+    );
+    assert_eq!(
+        daemon
+            .prefetch_stats
+            .dedup_join_waits
+            .load(Ordering::Relaxed),
+        0,
+        "demand must not park behind another task's claim"
+    );
+    // `_gate` is still held: the plan never reached the stalled candidate,
+    // so the demand was served while the prefetch stayed parked.
+    assert!(
+        !daemon.downloading.read().await.contains_key(&stalled_key),
+        "the stalled candidate must still be unstarted when demand is served"
+    );
+    assert!(
+        !config
+            .store_dir()
+            .join(&stalled_key)
+            .join("meta.json")
+            .exists(),
+        "the stalled candidate must not have been downloaded"
     );
 }
 
@@ -20958,13 +21203,16 @@ fn handed_adoptions_are_answered_at_once_and_registered_later() {
             "request {i}"
         );
     }
+    // The registrar's store open and transaction take what the machine
+    // gives them: wait for its batches as a hang only.
     let start = Instant::now();
-    while !daemon.pending_adoptions.lock().unwrap().is_empty()
-        && start.elapsed() < Duration::from_secs(10)
-    {
+    while !daemon.pending_adoptions.lock().unwrap().is_empty() && start.elapsed() < HANG_GUARD {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(daemon.pending_adoptions.lock().unwrap().is_empty());
+    assert!(
+        daemon.pending_adoptions.lock().unwrap().is_empty(),
+        "the registrar must write and unpin every handed adoption"
+    );
     for i in 0..8 {
         assert!(store.contains(&key(100 + i)));
         assert!(!store.contains(&key(200 + i)));
@@ -21009,4 +21257,60 @@ fn a_taken_adoption_pins_both_keys_until_registered() {
     };
     unpin_adoption(&daemon.pending_adoptions, &request);
     assert!(!pins("legacy") && !pins("current"));
+}
+
+/// The heartbeat's file work (a socket stat, a state write that fsyncs) runs
+/// on the blocking pool: on a runtime of one worker, a beat stuck for 1.5 s
+/// must not delay another task's 50 ms timer. Inline, the stuck beat held the
+/// only worker and the timer woke 1.5 s late, the "answered late" stalls of
+/// a daemon whose heartbeat fsync waited on a saturated disk. A stop waits
+/// for the beat in progress, so no state write outlives a shutdown that
+/// waits for it.
+#[test]
+fn heartbeat_file_work_never_holds_a_runtime_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let stop = Arc::new(Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (beat_started, beat_finished) = (Arc::clone(&started), Arc::clone(&finished));
+        let heartbeat = tokio::spawn(run_heartbeat(
+            Duration::from_millis(20),
+            Arc::clone(&stop),
+            || None,
+            move || {
+                beat_started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1500));
+                beat_finished.fetch_add(1, Ordering::SeqCst);
+                Beat::Written(Ok(()))
+            },
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the heartbeat never beat");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = asked.elapsed();
+        stop.notify_one();
+        let ended = tokio::time::timeout(Duration::from_secs(10), heartbeat)
+            .await
+            .expect("a stop ends the heartbeat")
+            .expect("the heartbeat does not panic");
+        assert_eq!(ended, HeartbeatEnd::Stopped);
+        assert!(
+            late < Duration::from_millis(1000),
+            "a stuck beat held the runtime's only worker: a 50 ms sleep took {late:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            finished.load(Ordering::SeqCst),
+            "the heartbeat returned while a beat's state write was still running"
+        );
+    });
 }

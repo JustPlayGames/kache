@@ -1,3 +1,4 @@
+mod blob_reach_tests;
 mod compiler_gc_tests;
 mod cost_backfill_tests;
 mod index_pool_tests;
@@ -2053,6 +2054,90 @@ fn a_put_never_adopts_a_blob_that_does_not_hold_its_bytes() {
     }
 }
 
+/// A pending entry that can never flush (a power loss left its metadata
+/// empty, or its blob all zeros at full size) is evicted by the flush, not
+/// taken first by every flush for good: once a batch of them sat at the
+/// head of the queue, nothing stored after them was flushed (2026-12-05:
+/// 89 such entries, 8,870 pending, none flushed since the reboot). The
+/// zeroed blob goes with its last entry, so no put adopts it again.
+#[test]
+fn a_flush_evicts_pending_entries_that_can_never_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        deferred_durability: true,
+        ..test_config(dir.path())
+    };
+    let store = Store::open(&config).unwrap();
+    for (key, created_at) in [
+        ("zeroed", "2000-01-01 00:00:00"),
+        ("emptied", "2000-01-01 00:00:01"),
+        ("sound", "2000-01-01 00:00:02"),
+    ] {
+        put_outputs(&store, dir.path(), key, "one", &[("libout.rlib", key.as_bytes())]);
+        store
+            .db()
+            .execute(
+                "UPDATE entries SET created_at = ?1 WHERE cache_key = ?2",
+                params![created_at, key],
+            )
+            .unwrap();
+    }
+    let overwrite = |path: &Path, bytes: &[u8]| {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    let zeroed = store.blob_path(&content_hash(b"zeroed"));
+    overwrite(&zeroed, &[0; 6]);
+    overwrite(&store.entry_dir("emptied").join("meta.json"), b"");
+
+    assert_eq!(store.flush_durability(2).unwrap(), 0);
+    assert_eq!(store.flush_durability(2).unwrap(), 1);
+    assert!(store.entry_is_durable("sound"));
+    assert!(!store.contains("zeroed"));
+    assert!(!store.contains("emptied"));
+    assert!(!zeroed.exists(), "the zeroed blob went with its last entry");
+}
+
+/// The other two writers of a blob replace a file at its address that is
+/// not its size, as a put does: the locked phase's re-materialize and an
+/// imported download. A power loss before a deferred flush left 64 empty
+/// files under full blobs' names (2026-12-05); both writers kept them, and
+/// every store of those bytes through them referenced an empty blob that
+/// each lookup rejected.
+#[test]
+fn no_writer_keeps_an_empty_file_at_a_blob_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let empty_at = |bytes: &[u8]| {
+        let blob = store.blob_path(&content_hash(bytes));
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, b"").unwrap();
+        set_blob_readonly(&blob);
+        blob
+    };
+
+    let source = dir.path().join("out.rlib");
+    fs::write(&source, b"re-materialized bytes").unwrap();
+    let blob = empty_at(b"re-materialized bytes");
+    store
+        .rematerialize_and_verify(
+            &source,
+            &content_hash(b"re-materialized bytes"),
+            b"re-materialized bytes".len() as u64,
+            "out.rlib",
+            false,
+        )
+        .unwrap();
+    assert_eq!(fs::read(&blob).unwrap(), b"re-materialized bytes");
+
+    let blob = empty_at(b"downloaded bytes");
+    extract_download(&store, "downloaded", &[("a.rlib", b"downloaded bytes")]);
+    store.import_downloaded_entry("downloaded").unwrap();
+    assert_eq!(fs::read(&blob).unwrap(), b"downloaded bytes");
+}
+
 /// An output that changes between the digest read up front and its
 /// snapshot is staged in the wrong shard. The snapshot's own digest still
 /// decides where it is published, and the wrong shard keeps nothing.
@@ -2584,7 +2669,13 @@ fn deferred_publish_is_repaired_by_the_locked_phase() {
     assert!(!blob.exists());
 
     store
-        .rematerialize_and_verify(&source, &hash, "out.rlib", false)
+        .rematerialize_and_verify(
+            &source,
+            &hash,
+            b"removed-under-the-publisher".len() as u64,
+            "out.rlib",
+            false,
+        )
         .unwrap();
     assert_eq!(fs::read(&blob).unwrap(), b"removed-under-the-publisher");
 }
@@ -2944,7 +3035,13 @@ fn rematerialize_accepts_untouched_source() {
     let hash = crate::file_hash::hash_file(&source).unwrap();
 
     store
-        .rematerialize_and_verify(&source, &hash, "out.rlib", false)
+        .rematerialize_and_verify(
+            &source,
+            &hash,
+            b"stable-content".len() as u64,
+            "out.rlib",
+            false,
+        )
         .unwrap();
     assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), b"stable-content");
 }
@@ -2965,7 +3062,7 @@ fn rematerialize_refuses_mutated_source() {
     fs::write(&source, b"mutated-after-snapshot").unwrap();
 
     let err = store
-        .rematerialize_and_verify(&source, &hash, "out.rlib", false)
+        .rematerialize_and_verify(&source, &hash, b"original".len() as u64, "out.rlib", false)
         .unwrap_err();
     assert!(
         err.to_string().contains("refusing to commit"),
@@ -3113,14 +3210,21 @@ fn blob_ingest_keeps_each_stores_durability_policy() {
             .rematerialize_and_verify_via(
                 &source,
                 &hash,
+                bytes.len() as u64,
                 "libout.rlib",
                 false,
-                |source, blob, allow_hardlink, observed_durable| {
+                |source, blob, size, allow_hardlink, observed_durable| {
                     assert_eq!(
                         observed_durable, durable,
                         "phase-2 recovery uses its owning store's durability"
                     );
-                    materialize_blob_with_durability(source, blob, allow_hardlink, observed_durable)
+                    materialize_blob_with_durability(
+                        source,
+                        blob,
+                        size,
+                        allow_hardlink,
+                        observed_durable,
+                    )
                 },
             )
             .unwrap();
@@ -3870,21 +3974,98 @@ fn durability_verification_bounds_handles_at_the_64_record_boundary() {
         .unwrap();
         let last = &meta.files[count - 1];
         let blob = store.blob_path(&last.hash);
-        // A blob replaced by an identical copy after its flush is not the file
-        // flushed: past the handle bound only its fingerprint tells.
+        // A link and a time stamp on a blob between its flush and the writer
+        // lock, as a restore makes them, leave the same bytes: the blob is
+        // verified again under the lock and promoted. Other bytes of the same
+        // size put in its place are not.
         #[cfg(unix)]
         {
+            let original = fs::read(&blob).unwrap();
+            let link = dir.path().join("consumer.rlib");
+            assert!(
+                store
+                    .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                        fs::hard_link(&blob, &link).unwrap();
+                        fs::File::open(&blob)
+                            .unwrap()
+                            .set_modified(
+                                std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+                            )
+                            .unwrap();
+                    })
+                    .unwrap(),
+                "a blob linked after its flush was not promoted ({count} records)"
+            );
+            fs::remove_file(&link).unwrap();
+            assert_eq!(store.pending_durability().unwrap(), 0);
+
+            put();
             assert!(
                 !store
                     .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
-                        let copy = blob.with_extension("copy");
-                        fs::copy(&blob, &copy).unwrap();
-                        fs::rename(&copy, &blob).unwrap();
+                        let other = blob.with_extension("other");
+                        fs::write(&other, vec![b'y'; last.size as usize]).unwrap();
+                        fs::rename(&other, &blob).unwrap();
                     })
                     .unwrap(),
-                "a blob replaced after its flush was promoted ({count} records)"
+                "other bytes put in a blob's place after its flush were promoted ({count} records)"
             );
             assert_eq!(store.pending_durability().unwrap(), 1);
+            assert!(!store.entry_is_durable("many-artifacts"));
+            let restored = blob.with_extension("restored");
+            fs::write(&restored, &original).unwrap();
+            fs::rename(&restored, &blob).unwrap();
+
+            // Past the handle bound, other bytes written in place after the
+            // blob was read are the same inode: its fingerprint's times tell.
+            if count == 65 {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::File::open(&blob)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+                assert!(
+                    !store
+                        .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                            let other = vec![b'z'; original.len()];
+                            let mut file = fs::OpenOptions::new().write(true).open(&blob).unwrap();
+                            std::io::Write::write_all(&mut file, &other).unwrap();
+                        })
+                        .unwrap(),
+                    "a blob rewritten in place after its flush was promoted"
+                );
+                assert_eq!(store.pending_durability().unwrap(), 1);
+
+                // Other bytes written in place while the blob is flushed, after
+                // its bytes were read: the fingerprint from before the read
+                // tells, not one taken after it.
+                fs::write(&blob, &original).unwrap();
+                fs::File::open(&blob)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+                let identity = kache_fs::file_identity(&blob).unwrap();
+                assert!(
+                    !store
+                        .flush_entry_durability_with(
+                            "many-artifacts",
+                            |file| {
+                                if kache_fs::handle_identity(file).ok() == Some(identity) {
+                                    let other = vec![b'w'; original.len()];
+                                    let mut writer =
+                                        fs::OpenOptions::new().write(true).open(&blob).unwrap();
+                                    std::io::Write::write_all(&mut writer, &other).unwrap();
+                                }
+                                file.sync_all()
+                            },
+                            || {},
+                        )
+                        .unwrap(),
+                    "a blob rewritten while it was flushed was promoted"
+                );
+                assert_eq!(store.pending_durability().unwrap(), 1);
+            }
         }
         let mut permissions = fs::metadata(&blob).unwrap().permissions();
         permissions.set_readonly(false);
@@ -4086,10 +4267,6 @@ fn durability_flush_verifies_reopened_imports_and_continues_after_corruption() {
         drop(store);
 
         let reopened = Store::open_with_options(&config, StoreOptions::from_env(|_| None)).unwrap();
-        assert_eq!(reopened.flush_durability(2).unwrap(), 1);
-        assert!(!reopened.entry_is_durable(&damaged));
-        assert!(reopened.entry_is_durable(&intact));
-        assert_eq!(reopened.pending_durability().unwrap(), 1);
         let read_only =
             Store::open_read_only_with_options(&config, StoreOptions::from_env(|_| None)).unwrap();
         assert!(read_only.get_read_only(&damaged).unwrap().is_none());
@@ -4097,8 +4274,12 @@ fn durability_flush_verifies_reopened_imports_and_continues_after_corruption() {
             reopened.contains(&damaged),
             "read-only lookup must not evict"
         );
-        assert!(reopened.get(&damaged).unwrap().is_none());
+        // The damaged entry never flushes: the flush evicts it, as a
+        // lookup would, and goes on to the intact one.
+        assert_eq!(reopened.flush_durability(2).unwrap(), 1);
         assert!(!reopened.contains(&damaged));
+        assert!(reopened.entry_is_durable(&intact));
+        assert_eq!(reopened.pending_durability().unwrap(), 0);
         assert!(reopened.get(&intact).unwrap().is_some());
     }
 }
@@ -8616,25 +8797,44 @@ fn dropping_store_lock_unlocks_even_with_a_duplicated_handle() {
     drop(duplicate);
 }
 
+/// How long [`process_exit_releases_advisory_key_lock`] waits for its child
+/// to take the key, and how long the child holds it: the child starts this
+/// test program and opens a fresh store, which a loaded machine stretches
+/// past seconds, so the bound only turns a hang into a failure.
+const LOCK_CHILD_HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// A child process killed and reaped when the test ends, a failed one too,
+/// so that a failure leaves no fixture holding the key behind it.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn process_exit_releases_advisory_key_lock() {
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("lock-ready");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "store::tests::advisory_key_lock_child_fixture",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("KACHE_TEST_ADVISORY_LOCK_ROOT", dir.path())
-        .spawn()
-        .unwrap();
+    let mut child = KilledOnDrop(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::advisory_key_lock_child_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KACHE_TEST_ADVISORY_LOCK_ROOT", dir.path())
+            .spawn()
+            .unwrap(),
+    );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + LOCK_CHILD_HANG_GUARD;
     while !ready.exists() && std::time::Instant::now() < deadline {
         assert!(
-            child.try_wait().unwrap().is_none(),
+            child.0.try_wait().unwrap().is_none(),
             "lock fixture exited before acquiring the key"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -8646,8 +8846,8 @@ fn process_exit_releases_advisory_key_lock() {
         store.try_lock("crash-release").unwrap().is_none(),
         "child must own the key before it exits"
     );
-    child.kill().unwrap();
-    child.wait().unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
     assert!(
         store.try_lock("crash-release").unwrap().is_some(),
         "the OS must release the key lock when its process exits"
@@ -8665,7 +8865,8 @@ fn advisory_key_lock_child_fixture() {
         .unwrap()
         .expect("fixture key lock");
     fs::write(root.join("lock-ready"), b"ready").unwrap();
-    std::thread::sleep(Duration::from_secs(30));
+    // The parent kills this process once it has checked the key is held.
+    std::thread::sleep(LOCK_CHILD_HANG_GUARD);
 }
 
 #[test]
@@ -12070,7 +12271,7 @@ fn publish_racing_an_unlink_never_errors() {
 
     // With the remover stopped, the locked phase's repair always lands.
     store
-        .rematerialize_and_verify(&source, &hash, "out.rlib", false)
+        .rematerialize_and_verify(&source, &hash, content.len() as u64, "out.rlib", false)
         .unwrap();
     assert_eq!(fs::read(&blob).unwrap(), content);
 }
@@ -14581,6 +14782,37 @@ fn an_unmarked_lock_excludes_without_writing_its_file() {
     assert!(!note.exists(), "a marked acquire clears a dead note");
 }
 
+/// Nothing clears a mark or a note that an unmarked lock's holder leaves when
+/// it dies, so mark_storing and mark_note write neither on one. A debug build
+/// panics on the misuse instead; the release build's no-op is what ships, and
+/// only a release run of this test checks it (`cargo nextest run --release`).
+/// Checked while the lock is held: a holder's own mark and note go as it
+/// releases, so only a killed holder's are left.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "an unmarked lock never clears")
+)]
+fn an_unmarked_lock_leaves_no_mark_or_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot");
+    std::fs::write(&path, b"").unwrap();
+    let mut lock = StoreLock::try_acquire_unmarked(&path)
+        .unwrap()
+        .expect("lock acquired");
+    lock.mark_storing();
+    lock.mark_note("left");
+    assert!(
+        !path.with_extension("storing").exists(),
+        "an unmarked lock left a storing mark"
+    );
+    assert!(
+        !path.with_extension("note").exists(),
+        "an unmarked lock left a note"
+    );
+    drop(lock);
+}
+
 #[test]
 fn acquire_yields_to_the_claimant_holding_the_replacement_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -15834,6 +16066,10 @@ fn verified_batch_import_checks_each_artifact_field_independently() {
     assert!(store.import_verified_restored_entries(&[entry]).is_err());
 }
 
+/// A file of the blob's size with other bytes (all zeros, as a power loss
+/// leaves one) is kept as the winner, and the strict flush rejects the
+/// import. A file of another size is no blob and is replaced instead
+/// (no_writer_keeps_an_empty_file_at_a_blob_address).
 #[test]
 fn verified_batch_import_preserves_but_rejects_a_corrupt_existing_blob() {
     let tmp = tempfile::tempdir().unwrap();
@@ -15843,14 +16079,15 @@ fn verified_batch_import_preserves_but_rejects_a_corrupt_existing_blob() {
         .to_string();
     let entry = write_verified_fixture(&store, &key, &key, "lib.rlib", None);
     let blob = store.blob_path(&entry.meta.files[0].hash);
+    let corrupt = vec![0; entry.meta.files[0].size as usize];
     std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-    std::fs::write(&blob, b"pre-existing immutable blob").unwrap();
+    std::fs::write(&blob, &corrupt).unwrap();
 
     store
         .import_verified_restored_entries(&[entry])
         .expect_err("a corrupt existing blob must not become a strict hit");
     assert!(!store.entry_is_durable(&key));
-    assert_eq!(std::fs::read(blob).unwrap(), b"pre-existing immutable blob");
+    assert_eq!(std::fs::read(blob).unwrap(), corrupt);
 }
 
 #[test]
@@ -17529,6 +17766,140 @@ fn read_only_store_sees_entries_committed_after_it_opened() {
     );
 }
 
+/// The daemon opens a read-only store beside its own connections when the
+/// shared one is busy. Closing any descriptor of index.db drops every POSIX
+/// lock this process holds on it, so the open must not touch the file
+/// outside SQLite: the owner's shared lock has to survive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    ro_put(&owner, src.path(), "k", b"bytes");
+    let inode = format!(
+        ":{}",
+        fs::metadata(dir.path().join("index.db")).unwrap().ino()
+    );
+    let pid = std::process::id().to_string();
+    let locks = || {
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.get(4) == Some(&pid.as_str())
+                    && fields.get(5).is_some_and(|file| file.ends_with(&inode))
+            })
+            .count()
+    };
+    assert!(
+        locks() > 0,
+        "the owner's WAL connection holds a shared lock"
+    );
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.contains("k"));
+    drop(ro);
+    assert!(
+        locks() > 0,
+        "a read-only open in the owner's process must not drop the owner's lock"
+    );
+
+    for name in ["index.db-wal", "index.db-shm"] {
+        let side = dir.path().join(name);
+        let saved = dir.path().join("saved-side-file");
+        fs::rename(&side, &saved).unwrap();
+        let result = Store::open_live_read_only(&config);
+        fs::rename(&saved, &side).unwrap();
+        let err = result.err().expect("a live index needs both side files");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(locks() > 0, "a missing {name} must not drop the lock");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_read_only_open_preserves_a_snapshot_across_a_writer_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    owner
+        .db()
+        .execute_batch("CREATE TABLE lock_test (id INTEGER); INSERT INTO lock_test VALUES (1);")
+        .unwrap();
+    let owner_db = owner.db();
+    let snapshot = owner_db.unchecked_transaction().unwrap();
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM lock_test", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&snapshot), 1);
+    let reader = Store::open_live_read_only(&config).unwrap();
+    assert_eq!(count(&reader.db()), 1);
+    drop(reader);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "store::tests::live_read_only_snapshot_writer_fixture",
+        ])
+        .env("KACHE_TEST_LIVE_INDEX", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "writer failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(count(&snapshot), 1, "the reader keeps its snapshot");
+    snapshot.commit().unwrap();
+    assert_eq!(count(&owner_db), 2, "the writer's commit is visible");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture for live_read_only_open_preserves_a_snapshot_across_a_writer_exit"]
+fn live_read_only_snapshot_writer_fixture() {
+    let root = PathBuf::from(std::env::var_os("KACHE_TEST_LIVE_INDEX").expect("fixture root"));
+    let writer = Store::open(test_config(&root)).unwrap();
+    writer
+        .db()
+        .execute("INSERT INTO lock_test VALUES (2)", [])
+        .unwrap();
+}
+
+#[test]
+fn external_read_only_open_still_accepts_a_rollback_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    {
+        let owner = Store::open(&config).unwrap();
+        ro_put(&owner, src.path(), "k", b"bytes");
+        let mode: String = owner
+            .db()
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
+    // The writer can leave side files behind after switching journal modes.
+    for suffix in ["-wal", "-shm"] {
+        let side = index_sidecar_path(&config.index_db_path(), suffix);
+        if side.is_file() {
+            fs::remove_file(side).unwrap();
+        }
+    }
+    assert!(Store::open_live_read_only(&config).is_err());
+    let external = Store::open_read_only(&config).unwrap();
+    assert!(external.contains("k"));
+}
+
 #[test]
 fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -17556,6 +17927,21 @@ fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
         ro_tree_snapshot(dir.path()),
         before,
         "the refusal created nothing"
+    );
+
+    // Side files without an index: refused by name, and no index created.
+    let orphan = tempfile::tempdir().unwrap();
+    for side in ["index.db-wal", "index.db-shm"] {
+        fs::write(orphan.path().join(side), b"").unwrap();
+    }
+    let err = Store::open_read_only(test_config(orphan.path()))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("no index at"), "{err}");
+    assert!(
+        !orphan.path().join("index.db").exists(),
+        "no index is created"
     );
 }
 

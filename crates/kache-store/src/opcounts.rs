@@ -23,6 +23,9 @@ struct InvocationBytes {
     restore_copy_permission: Cell<u64>,
     restore_copy_exclusive: Cell<u64>,
     restore_copy_other: Cell<u64>,
+    restore_copy_writable: Cell<u64>,
+    restore_copy_executable: Cell<u64>,
+    restore_copy_exclusive_executable: Cell<u64>,
 }
 
 thread_local! {
@@ -248,6 +251,9 @@ static RESTORE_COPY_CROSS_DEVICE_BYTES: AtomicU64 = AtomicU64::new(0);
 static RESTORE_COPY_PERMISSION_BYTES: AtomicU64 = AtomicU64::new(0);
 static RESTORE_COPY_EXCLUSIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static RESTORE_COPY_OTHER_BYTES: AtomicU64 = AtomicU64::new(0);
+static RESTORE_COPY_WRITABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static RESTORE_COPY_EXECUTABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static RESTORE_COPY_EXCLUSIVE_EXECUTABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Record `bytes` copied into the store because `link(2)` failed with
 /// `CrossesDevices` (EXDEV across mounts, including two bind mounts of one
@@ -355,6 +361,40 @@ pub fn record_restore_copy_other(bytes: u64) {
     );
 }
 
+/// Record `bytes` restored by copy by design for a writable output
+/// (`LinkStrategy::WritableCopy`: metadata a later step rewrites in place),
+/// with no reflink to share the blocks.
+pub fn record_restore_copy_writable(bytes: u64) {
+    record_bytes(
+        &RESTORE_COPY_WRITABLE_BYTES,
+        |counts| &counts.restore_copy_writable,
+        bytes,
+    );
+}
+
+/// Record `bytes` restored by copy by design for a file that runs or loads
+/// (`LinkStrategy::Copy`, or an `ExecutableHardlink` whose blob cannot be
+/// shared as it is), with no reflink to share the blocks.
+pub fn record_restore_copy_executable(bytes: u64) {
+    record_bytes(
+        &RESTORE_COPY_EXECUTABLE_BYTES,
+        |counts| &counts.restore_copy_executable,
+        bytes,
+    );
+}
+
+/// Record `bytes` of [`record_restore_copy_exclusive`]'s that belong to an
+/// `ExecutableHardlink` restore, so the exclusive-carrier copies split into
+/// loadable files and plain hardlink kinds. Counted in both.
+#[cfg(unix)]
+pub fn record_restore_copy_exclusive_executable(bytes: u64) {
+    record_bytes(
+        &RESTORE_COPY_EXCLUSIVE_EXECUTABLE_BYTES,
+        |counts| &counts.restore_copy_exclusive_executable,
+        bytes,
+    );
+}
+
 /// Bytes copied into the store after an EXDEV hardlink failure.
 pub fn store_copy_cross_device_bytes() -> u64 {
     bytes(&STORE_COPY_CROSS_DEVICE_BYTES, |counts| {
@@ -409,6 +449,28 @@ pub fn restore_copy_other_bytes() -> u64 {
     })
 }
 
+/// Bytes restored by copy by design for writable outputs.
+pub fn restore_copy_writable_bytes() -> u64 {
+    bytes(&RESTORE_COPY_WRITABLE_BYTES, |counts| {
+        &counts.restore_copy_writable
+    })
+}
+
+/// Bytes restored by copy by design for files that run or load.
+pub fn restore_copy_executable_bytes() -> u64 {
+    bytes(&RESTORE_COPY_EXECUTABLE_BYTES, |counts| {
+        &counts.restore_copy_executable
+    })
+}
+
+/// Exclusive-carrier copy bytes of `ExecutableHardlink` restores (a part of
+/// [`restore_copy_exclusive_bytes`]).
+pub fn restore_copy_exclusive_executable_bytes() -> u64 {
+    bytes(&RESTORE_COPY_EXCLUSIVE_EXECUTABLE_BYTES, |counts| {
+        &counts.restore_copy_exclusive_executable
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +491,10 @@ mod tests {
         #[cfg(unix)]
         record_restore_copy_exclusive(bytes + 12);
         record_restore_copy_other(bytes + 13);
+        record_restore_copy_writable(bytes + 14);
+        record_restore_copy_executable(bytes + 15);
+        #[cfg(unix)]
+        record_restore_copy_exclusive_executable(bytes + 16);
     }
 
     fn assert_invocation_bytes(bytes: u64) {
@@ -449,6 +515,12 @@ mod tests {
         #[cfg(not(unix))]
         assert_eq!(restore_copy_exclusive_bytes(), 0);
         assert_eq!(restore_copy_other_bytes(), bytes + 13);
+        assert_eq!(restore_copy_writable_bytes(), bytes + 14);
+        assert_eq!(restore_copy_executable_bytes(), bytes + 15);
+        #[cfg(unix)]
+        assert_eq!(restore_copy_exclusive_executable_bytes(), bytes + 16);
+        #[cfg(not(unix))]
+        assert_eq!(restore_copy_exclusive_executable_bytes(), 0);
     }
 
     fn assert_empty_invocation() {
@@ -466,6 +538,9 @@ mod tests {
         assert_eq!(restore_copy_permission_bytes(), 0);
         assert_eq!(restore_copy_exclusive_bytes(), 0);
         assert_eq!(restore_copy_other_bytes(), 0);
+        assert_eq!(restore_copy_writable_bytes(), 0);
+        assert_eq!(restore_copy_executable_bytes(), 0);
+        assert_eq!(restore_copy_exclusive_executable_bytes(), 0);
     }
 
     #[test]

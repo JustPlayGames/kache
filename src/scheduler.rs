@@ -1616,8 +1616,8 @@ pub enum TestWant {
 /// Slots held by a running test binary.
 ///
 /// `_markers` holds one marker per slot, in the order of `_slots`. Its
-/// children find the lowest one through [`TEST_LEASE_ENV`]. They are
-/// declared first so they are released before the slots: whoever takes a
+/// children find the lowest one through [`TEST_LEASE_ENV`]. `shrink_to`
+/// and `Drop` release the markers before the slots, so whoever takes a
 /// slot next can always lock its marker.
 pub struct TestLease {
     root: PathBuf,
@@ -1687,6 +1687,11 @@ impl Drop for TestLease {
         if let Some((path, _)) = self.holder.take() {
             let _ = fs::remove_file(path);
         }
+        // Unlock before publishing, so a waiter that wakes can take the
+        // slots. Markers first; see the struct doc.
+        self._markers.clear();
+        self._slots.clear();
+        permit_wait::notify(&self.root);
     }
 }
 
@@ -3072,18 +3077,29 @@ mod tests {
                             wait_for_lock(&path, Duration::from_secs(5), Duration::from_millis(5))
                                 .is_err()
                         ),
-                        _ => assert!(
-                            scheduler
-                                .wait_for_permit(queue::Kind::Compile, |_, _| 1, false)
-                                .is_none()
-                        ),
+                        _ => {
+                            let request = Request::new(queue::Kind::Compile, false);
+                            let mut ticket = None;
+                            assert!(
+                                scheduler
+                                    .wait_for_request(&request, |_, _| 1, &mut ticket)
+                                    .is_none()
+                            );
+                            assert_eq!(
+                                request.evidence.borrow().outcome,
+                                SchedulerOutcome::Cancelled,
+                                "the cancellation ended the wait, not its timeout"
+                            );
+                        }
                     }
                 });
+                // Each wait gives up after 5 s on its own: the lock waits then
+                // answer Ok, the permit wait a timeout's outcome, so the
+                // asserts above tell a cancellation from a wait that ran out
+                // whatever the machine's load.
                 std::thread::sleep(Duration::from_millis(30));
-                let cancelled = std::time::Instant::now();
                 token.cancel();
                 worker.join().unwrap();
-                assert!(cancelled.elapsed() < Duration::from_secs(1));
             });
         }
     }
@@ -3096,6 +3112,24 @@ mod tests {
         Scheduler::open_with(dir, pool, Duration::from_secs(5), Duration::from_millis(10)).unwrap()
     }
 
+    /// How long [`bounded_test_wait`] lets a wait run before it cancels it.
+    /// Only a wait that ignores the spent allowance gets there: a correct one
+    /// ends in milliseconds, and a broken one runs to a timeout of its own,
+    /// all longer than this: the scheduler's own wait from
+    /// [`guarded_scheduler`], the 30 s capacity wait, [`WAIT_TIMEOUT`].
+    /// The asserts then read what ended the wait. At 2 s, a machine stall of
+    /// that long cancelled correct waits.
+    const TEST_WAIT_GUARD: Duration = Duration::from_secs(20);
+
+    /// [`test_scheduler`] for a test of [`bounded_test_wait`]: its own wait
+    /// is longer than the guard, so a wait that ignores the spent allowance
+    /// and takes the scheduler's wait instead is cancelled, not ended by it.
+    fn guarded_scheduler(dir: &Path, pool: u32) -> Scheduler {
+        pressure::force(Some(Level::Calm));
+        Scheduler::open_with(dir, pool, Duration::from_secs(120), Duration::from_millis(10))
+            .unwrap()
+    }
+
     fn bounded_test_wait<T>(work: impl FnOnce() -> T) -> T {
         let token = crate::invocation::process::Cancellation::default();
         let _scope = crate::invocation::process::CancellationScope::enter(Some(token.clone()));
@@ -3103,7 +3137,7 @@ mod tests {
             let (stop, receive) = std::sync::mpsc::channel();
             threads.spawn(move || {
                 if matches!(
-                    receive.recv_timeout(Duration::from_secs(2)),
+                    receive.recv_timeout(TEST_WAIT_GUARD),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     token.cancel();
@@ -3124,7 +3158,7 @@ mod tests {
             (4, Level::Critical),
         ] {
             let dir = temp_cache();
-            let scheduler = test_scheduler(dir.path(), pool);
+            let scheduler = guarded_scheduler(dir.path(), pool);
             let _pin = PinnedPressure::new(level);
             let holder = scheduler.acquire_permit(pool).unwrap();
             let _scope = InvocationWaitScope::with_budget(Duration::ZERO);
@@ -3147,7 +3181,7 @@ mod tests {
     #[test]
     fn a_compiler_spends_its_remaining_allowance_before_recovery() {
         let dir = temp_cache();
-        let scheduler = test_scheduler(dir.path(), 1);
+        let scheduler = guarded_scheduler(dir.path(), 1);
         let _holder = scheduler.acquire_permit(1).unwrap();
         let _scope = InvocationWaitScope::with_budget(Duration::from_millis(50));
         let recovered = bounded_test_wait(|| scheduler.acquire_permit(1)).unwrap();
@@ -3161,7 +3195,7 @@ mod tests {
     #[test]
     fn recovery_preserves_the_final_deadline_when_weight_cannot_fit() {
         let dir = temp_cache();
-        let scheduler = test_scheduler(dir.path(), 4);
+        let scheduler = guarded_scheduler(dir.path(), 4);
         let _holder = scheduler.acquire_permit(4).unwrap();
         let _scope = InvocationWaitScope::with_budget(Duration::ZERO);
         bounded_test_wait(|| {
@@ -3169,6 +3203,13 @@ mod tests {
             assert!(
                 crate::invocation::process::check().is_ok(),
                 "the allowance must end the wait before test cancellation"
+            );
+            assert_eq!(
+                crate::opcounts::take_scheduler_decisions()
+                    .last()
+                    .map(|decision| decision.outcome),
+                Some(SchedulerOutcome::TimeoutFallback),
+                "the spent allowance ended the wait"
             );
         });
         assert_eq!(permits_in_use(dir.path()), Some(4));
@@ -3234,7 +3275,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let ahead = hold_ticket(dir.path(), 0, queue::Kind::Compile, 3, SystemTime::now());
+        let ahead = hold_ticket(dir.path(), 0, queue::Kind::Compile, 3, looking());
         for _ in 0..4 {
             queue::record_pass(&scheduler.root, ahead.entry()).unwrap();
         }
@@ -3287,7 +3328,7 @@ mod tests {
         let dir = temp_cache();
         let scheduler = test_scheduler(dir.path(), 4);
         let _running = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
-        let waiting = hold_ticket(dir.path(), 0, queue::Kind::Test, 3, SystemTime::now());
+        let waiting = hold_ticket(dir.path(), 0, queue::Kind::Test, 3, looking());
         for _ in 0..4 {
             queue::record_pass(&scheduler.root, waiting.entry()).unwrap();
         }
@@ -3328,7 +3369,7 @@ mod tests {
     #[test]
     fn spent_allowance_does_not_restart_discovery_flight_or_key_waits() {
         let dir = temp_cache();
-        let scheduler = test_scheduler(dir.path(), 1);
+        let scheduler = guarded_scheduler(dir.path(), 1);
         let identity = FlightIdentity::cc("queued").with_key("key");
         let _flight = StoreLock::try_acquire(&scheduler.flight_path(&identity))
             .unwrap()
@@ -3420,17 +3461,20 @@ mod tests {
             let _cancel = crate::invocation::process::CancellationScope::enter(Some(waiter_token));
             let _scope = InvocationWaitScope::with_budget(Duration::from_secs(5));
             let permit = copy.acquire_permit(1);
-            send.send(permit.is_none()).unwrap();
+            let outcome = crate::opcounts::take_scheduler_decisions()
+                .last()
+                .map(|decision| decision.outcome);
+            send.send((permit.is_none(), outcome)).unwrap();
         });
         std::thread::sleep(Duration::from_millis(30));
         token.cancel();
-        let cancelled = receive.recv_timeout(Duration::from_secs(2));
-        // Release the gate even on failure so a broken cancellation branch
-        // cannot leave a test thread parked for the rest of the suite.
+        // The waiter answers within its 5 s allowance either way: the
+        // outcome, not the time, says whether the cancellation ended it.
+        let answer = receive.recv();
         drop(gate);
         drop(holder);
         waiter.join().unwrap();
-        assert!(cancelled.unwrap());
+        assert_eq!(answer.unwrap(), (true, Some(SchedulerOutcome::Cancelled)));
 
         let holder = scheduler.acquire_permit(1).unwrap();
         fs::remove_file(permits_dir(&scheduler.root).join("recovery-0")).unwrap();
@@ -4397,16 +4441,13 @@ mod tests {
             scheduler.acquire_permit(1).is_some()
         });
         std::thread::sleep(Duration::from_millis(30));
-        let started = std::time::Instant::now();
         child.kill().unwrap();
         child.wait().unwrap();
+        // A wait that ran out its 5 s returns no permit, so a permit is a
+        // pool the kill opened.
         assert!(
             waiter.join().unwrap(),
             "a killed holder must not keep the pool"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the pool must open without waiting out the permit timeout"
         );
     }
 
@@ -6268,6 +6309,21 @@ mod tests {
         assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("2"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ending_a_test_lease_wakes_waiters() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        drop(lease);
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen.wrapping_add(1),
+            "dropping the lease must publish a wake"
+        );
+    }
+
     #[test]
     fn a_marker_that_stays_busy_releases_the_slots() {
         let dir = temp_cache();
@@ -6363,8 +6419,12 @@ mod tests {
         queue::list(&scheduler_root(cache)).unwrap()
     }
 
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    fn wait_until(what: &str, done: impl FnMut() -> bool) {
+        wait_until_within(Duration::from_secs(10), what, done);
+    }
+
+    fn wait_until_within(within: Duration, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + within;
         while !done() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -6395,12 +6455,40 @@ mod tests {
             priority: Priority,
             level: Level,
         ) -> Self {
+            Self::spawn_with(cache, pool, weight, priority, level, Patience::Ordinary)
+        }
+
+        /// [`Requester::spawn`] for a test of the queue's order: see
+        /// [`Patience::InTurn`].
+        fn spawn_in_turn(cache: &Path, pool: u32, weight: u32, priority: Priority) -> Self {
+            Self::spawn_with(cache, pool, weight, priority, Level::Calm, Patience::InTurn)
+        }
+
+        fn spawn_with(
+            cache: &Path,
+            pool: u32,
+            weight: u32,
+            priority: Priority,
+            level: Level,
+            patience: Patience,
+        ) -> Self {
             let (admit, admitted) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
             let cache = cache.to_path_buf();
             let thread = std::thread::spawn(move || {
                 let _priority = InvocationPriorityScope::enter(Some(priority));
-                let scheduler = test_scheduler(&cache, pool);
+                let scheduler = match patience {
+                    Patience::Ordinary => test_scheduler(&cache, pool),
+                    Patience::InTurn => {
+                        queue::force_stale_after(Some(IN_TURN_WAIT));
+                        pressure::force(Some(Level::Calm));
+                        // Longer than the test's own wait, so an admission
+                        // out of turn always ends there, as a timeout.
+                        let wait = IN_TURN_WAIT * 2;
+                        Scheduler::open_with(&cache, pool, wait, Duration::from_millis(10))
+                            .unwrap()
+                    }
+                };
                 pressure::force(Some(level));
                 let Some(permit) = scheduler.acquire_permit(weight) else {
                     return false;
@@ -6424,10 +6512,32 @@ mod tests {
             requester
         }
 
+        /// [`Requester::running`] with [`Patience::InTurn`].
+        fn running_in_turn(cache: &Path, pool: u32, weight: u32, priority: Priority) -> Self {
+            let requester = Self::spawn_in_turn(cache, pool, weight, priority);
+            requester.admitted(IN_TURN_WAIT);
+            requester
+        }
+
         /// Spawn, then wait until the queue holds `queued` tickets.
         fn queued(cache: &Path, pool: u32, weight: u32, priority: Priority, queued: usize) -> Self {
-            let requester = Self::spawn(cache, pool, weight, priority);
-            wait_until("the request to queue", || {
+            Self::await_queued(cache, Self::spawn(cache, pool, weight, priority), queued)
+        }
+
+        /// [`Requester::queued`] with [`Patience::InTurn`].
+        fn queued_in_turn(
+            cache: &Path,
+            pool: u32,
+            weight: u32,
+            priority: Priority,
+            queued: usize,
+        ) -> Self {
+            let requester = Self::spawn_in_turn(cache, pool, weight, priority);
+            Self::await_queued(cache, requester, queued)
+        }
+
+        fn await_queued(cache: &Path, requester: Self, queued: usize) -> Self {
+            wait_until_within(IN_TURN_WAIT, "the request to queue", || {
                 super::tests::queued(cache).len() == queued
             });
             requester
@@ -6456,14 +6566,36 @@ mod tests {
         }
     }
 
+    /// How a [`Requester`]'s thread waits.
+    #[derive(Clone, Copy)]
+    enum Patience {
+        /// [`test_scheduler`]'s: a 5 s wait, and the queue skips a waiter
+        /// that has not looked for [`queue::STALE_AFTER`].
+        Ordinary,
+        /// For a test of the queue's order: no waiter goes stale while the
+        /// machine stalls it, and none stops waiting before the test's own
+        /// [`IN_TURN_WAIT`] runs out. The stale skip and the wait's end, both
+        /// by design, would otherwise let a 2 s stall reorder the queue or a
+        /// 5 s one drop a waiter. `queue.lock` still gives up after
+        /// [`queue::LOCK_WAIT`]: a waiter stalled 1 s while it holds it, or
+        /// between two tries for it, can still be passed.
+        InTurn,
+    }
+
+    /// How long an in-turn waiter stays fresh unseen (it waits twice this),
+    /// and how long the order tests that use it wait for each request to
+    /// queue and to be admitted: an admission in turn comes in milliseconds,
+    /// and one out of turn never comes before this runs out.
+    const IN_TURN_WAIT: Duration = Duration::from_secs(60);
+
     #[test]
     fn a_stream_of_small_requests_cannot_overtake_a_large_one_forever() {
         let dir = temp_cache();
         let cache = dir.path();
         let background = Priority::Background;
-        let first = Requester::running(cache, 2, 1, background);
-        let second = Requester::running(cache, 2, 1, background);
-        let large = Requester::queued(cache, 2, 2, background, 1);
+        let first = Requester::running_in_turn(cache, 2, 1, background);
+        let second = Requester::running_in_turn(cache, 2, 1, background);
+        let large = Requester::queued_in_turn(cache, 2, 2, background, 1);
         // Equal millisecond ranks are ordered by random ticket ID. Ensure the
         // later requests actually rank after the large one.
         let large_rank = queued(cache)[0].rank;
@@ -6474,9 +6606,9 @@ mod tests {
         // While the large request does not fit, smaller ones pass it, once
         // per slot of the pool.
         first.finish();
-        let pass_one = Requester::running(cache, 2, 1, background);
+        let pass_one = Requester::running_in_turn(cache, 2, 1, background);
         second.finish();
-        let pass_two = Requester::running(cache, 2, 1, background);
+        let pass_two = Requester::running_in_turn(cache, 2, 1, background);
         {
             let root = scheduler_root(cache);
             // Refresh truncates and rewrites ticket state under this lock.
@@ -6489,14 +6621,14 @@ mod tests {
 
         // The budget is spent: a freed slot is saved for the large request.
         pass_one.finish();
-        let late = Requester::queued(cache, 2, 1, background, 2);
+        let late = Requester::queued_in_turn(cache, 2, 1, background, 2);
         assert!(late.still_waiting(), "a third small request passed");
         assert!(large.still_waiting(), "one free slot is not enough");
         pass_two.finish();
-        large.admitted(Duration::from_secs(5));
+        large.admitted(IN_TURN_WAIT);
         assert!(late.still_waiting(), "the large request runs alone");
         large.finish();
-        late.admitted(Duration::from_secs(5));
+        late.admitted(IN_TURN_WAIT);
         late.finish();
         assert!(queued(cache).is_empty());
     }
@@ -6545,7 +6677,7 @@ mod tests {
             request.rank - 3_000,
             queue::Kind::Compile,
             4,
-            SystemTime::now(),
+            looking(),
         );
         let mut ticket = None;
         let scan = |ticket: &mut Option<queue::Ticket>| {
@@ -6600,7 +6732,7 @@ mod tests {
         let cache = temp_cache();
         let scheduler = test_scheduler(cache.path(), 2);
         let mut held = scheduler.take_free_slots(0..2);
-        let ahead = hold_ticket(cache.path(), 0, queue::Kind::Compile, 1, SystemTime::now());
+        let ahead = hold_ticket(cache.path(), 0, queue::Kind::Compile, 1, looking());
         let request = Request::new(queue::Kind::Compile, false);
         let mut ticket = None;
         let scan = |need, ticket: &mut Option<queue::Ticket>| {
@@ -6640,10 +6772,10 @@ mod tests {
     fn a_foreground_request_goes_before_earlier_background_ones() {
         let dir = temp_cache();
         let cache = dir.path();
-        let holder = Requester::running(cache, 1, 1, Priority::Background);
-        let background = Requester::queued(cache, 1, 1, Priority::Background, 1);
-        let later_background = Requester::queued(cache, 1, 1, Priority::Background, 2);
-        let foreground = Requester::queued(cache, 1, 1, Priority::Foreground, 3);
+        let holder = Requester::running_in_turn(cache, 1, 1, Priority::Background);
+        let background = Requester::queued_in_turn(cache, 1, 1, Priority::Background, 1);
+        let later_background = Requester::queued_in_turn(cache, 1, 1, Priority::Background, 2);
+        let foreground = Requester::queued_in_turn(cache, 1, 1, Priority::Foreground, 3);
         let ranks: Vec<u64> = queued(cache).iter().map(|entry| entry.rank).collect();
         assert!(
             ranks[0] + 9_000 < ranks[1],
@@ -6651,14 +6783,14 @@ mod tests {
         );
 
         holder.finish();
-        foreground.admitted(Duration::from_secs(5));
+        foreground.admitted(IN_TURN_WAIT);
         assert!(background.still_waiting());
         foreground.finish();
         // Background requests still run, in the order they came.
-        background.admitted(Duration::from_secs(5));
+        background.admitted(IN_TURN_WAIT);
         assert!(later_background.still_waiting());
         background.finish();
-        later_background.admitted(Duration::from_secs(5));
+        later_background.admitted(IN_TURN_WAIT);
         later_background.finish();
     }
 
@@ -6715,14 +6847,11 @@ mod tests {
         assert_eq!(queued(cache).len(), 1, "a killed waiter cannot clean up");
 
         drop(holder);
-        let started = std::time::Instant::now();
         let permit = scheduler.acquire_permit(1);
         assert!(permit.is_some());
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the dead ticket held the queue for {:?}",
-            started.elapsed()
-        );
+        // A ticket that only went stale keeps its place (see
+        // a_waiter_that_has_not_looked_for_a_while_is_skipped): only a
+        // planner that saw its owner dead deletes it.
         assert!(queued(cache).is_empty(), "the next planner deleted it");
         assert_eq!(
             fs::read_dir(scheduler_root(cache).join("waiters"))
@@ -6730,6 +6859,14 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// When a ticket a test holds last looked: an hour ahead, so it stays
+    /// fresh ([`queue::STALE_AFTER`]) however long the machine stalls the
+    /// test. Stamped `now`, it ages out in a 2 s stall and stops holding its
+    /// place, and the slot asserts behind it fail under load.
+    fn looking() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
     }
 
     /// A ticket held by this thread, as a waiter that last looked at `seen`.
@@ -6753,7 +6890,7 @@ mod tests {
         let dir = temp_cache();
         let cache = dir.path();
         let scheduler = budget_scheduler(cache, 1);
-        let fresh = hold_ticket(cache, 0, queue::Kind::Compile, 1, SystemTime::now());
+        let fresh = hold_ticket(cache, 0, queue::Kind::Compile, 1, looking());
         assert!(
             scheduler.acquire_permit(1).is_none(),
             "a live ticket ahead takes the free slot first"
@@ -6779,7 +6916,7 @@ mod tests {
         let older = StoreLock::try_acquire(&scheduler.permit_path(0))
             .unwrap()
             .unwrap();
-        let _ahead = hold_ticket(cache, 0, queue::Kind::Compile, 1, SystemTime::now());
+        let _ahead = hold_ticket(cache, 0, queue::Kind::Compile, 1, looking());
         assert!(
             scheduler.acquire_permit(1).is_none(),
             "slot 1 is the ticket's, slot 0 the older wrapper's"
@@ -6840,9 +6977,9 @@ mod tests {
         let dir = temp_cache();
         let cache = dir.path();
         let scheduler = budget_scheduler(cache, 8);
-        let now = SystemTime::now();
-        let _ahead = hold_ticket(cache, 0, queue::Kind::Test, 2, now);
-        let _behind = hold_ticket(cache, u64::MAX / 2, queue::Kind::Test, 1, now);
+        let seen = looking();
+        let _ahead = hold_ticket(cache, 0, queue::Kind::Test, 2, seen);
+        let _behind = hold_ticket(cache, u64::MAX / 2, queue::Kind::Test, 1, seen);
         let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
         // Slots 2 and 3 for the ticket ahead, 4 for the lease, 5 for the one
         // behind; 6 and 7 are spare.
@@ -6856,7 +6993,7 @@ mod tests {
         let cache = dir.path();
         let scheduler = budget_scheduler(cache, 4);
         let _lease = scheduler.acquire_test_lease(TestWant::Fixed(2)).unwrap();
-        let waiting = hold_ticket(cache, 0, queue::Kind::Test, 3, SystemTime::now());
+        let waiting = hold_ticket(cache, 0, queue::Kind::Test, 3, looking());
         for _ in 0..queue::pass_budget(4) {
             queue::record_pass(&scheduler.root, waiting.entry()).unwrap();
         }
@@ -6882,35 +7019,31 @@ mod tests {
         assert_eq!(running.marker_path(), tests_dir(&scheduler.root).join("1"));
         // A test that waits for three slots and has been passed out of budget
         // saves slots 2 and 3.
-        let waiting = hold_ticket(cache, 0, queue::Kind::Test, 3, SystemTime::now());
+        let waiting = hold_ticket(cache, 0, queue::Kind::Test, 3, looking());
         for _ in 0..queue::pass_budget(4) {
             queue::record_pass(&scheduler.root, waiting.entry()).unwrap();
         }
-        let started = std::time::Instant::now();
+        // The waiting ticket never goes stale (looking), so it saves slots
+        // 2 and 3 throughout: only the reserve is left.
         let permit = scheduler
             .acquire_permit(3)
             .expect("a heavy compile must fit in what tests leave: the reserve");
         let slots: Vec<u32> = permit._slots.iter().map(|(index, _)| *index).collect();
         assert_eq!(slots, [0]);
-        // Well before the waiting ticket goes stale and stops saving slots.
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
     fn a_pool_of_one_admits_queued_requests_in_turn() {
         let dir = temp_cache();
         let cache = dir.path();
-        let holder = Requester::running(cache, 1, 1, Priority::Foreground);
+        let holder = Requester::spawn_in_turn(cache, 1, 1, Priority::Foreground);
+        holder.admitted(IN_TURN_WAIT);
         let waiters: Vec<_> = (1..=3)
-            .map(|queued| Requester::queued(cache, 1, 1, Priority::Foreground, queued))
+            .map(|queued| Requester::queued_in_turn(cache, 1, 1, Priority::Foreground, queued))
             .collect();
         holder.finish();
         for waiter in waiters {
-            waiter.admitted(Duration::from_secs(5));
+            waiter.admitted(IN_TURN_WAIT);
             waiter.finish();
         }
         assert!(queued(cache).is_empty());

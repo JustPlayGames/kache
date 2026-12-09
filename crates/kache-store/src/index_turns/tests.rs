@@ -151,37 +151,75 @@ fn a_held_place_survives_short_tries() {
     assert_eq!(serving, 2);
 }
 
-/// A turn whose writer went silent (gone, or holding a ticket it never
-/// gives back) is passed over after a short while, not waited on forever.
-/// The while is up to when the writer behind it holds the lock: its commit
-/// flushes the disk twice, which took seconds on the build machine's busy
-/// disk (2026-11-22, load 199) and is no part of the turns.
+/// A dead head whose next in line already gave up is still passed over: a
+/// writer further back watches the head too. Before 12-03 only the next in
+/// line did, and the build machine's line stood at one ticket for a day.
 #[test]
-fn a_silent_head_is_passed_over() {
+fn a_silent_head_is_passed_over_when_the_next_in_line_left() {
     let dir = tempfile::tempdir().unwrap();
     let path = index(dir.path());
     let held = holder(&path);
-    // A connection that waits once, gives up keeping its place, and never
-    // asks again nor lets its place go.
     let silent = crate::open_index_db(&path).unwrap();
     let place = hold_index_place(&silent);
     set_index_busy_wait(&silent, Duration::from_millis(10)).unwrap();
     assert!(silent.execute_batch("BEGIN IMMEDIATE").is_err());
+    // The next in line waits once and leaves (its ticket is done).
+    let quitter = crate::open_index_db(&path).unwrap();
+    set_index_busy_wait(&quitter, Duration::from_millis(10)).unwrap();
+    assert!(quitter.execute_batch("BEGIN IMMEDIATE").is_err());
     let got = Arc::new(Mutex::new(Vec::new()));
     let patient = writer(&path, 1, Duration::from_secs(20), &got);
-    tickets_taken(&path, 2);
+    tickets_taken(&path, 3);
     let freed = Instant::now();
     drop(held);
     let locked = patient
         .join()
         .unwrap()
-        .expect("the writer behind a silent head still gets the lock");
+        .expect("the writer two behind a silent head still gets the lock");
     let waited = locked.duration_since(freed);
     assert!(
         waited < Duration::from_secs(2),
-        "a silent head is passed over in a stale head's wait, not the patient's ({waited:?})"
+        "a writer two behind a silent head waited for its whole wait ({waited:?})"
     );
     drop(place);
+}
+
+/// A turns file left with its served ticket more than the ring behind the
+/// next one (the build machine's of 12-03: 63,920 tickets behind one that was
+/// never served): the tickets whose slots later ones took are passed over at
+/// once, not one stale-head wait each, so the next writer gets the lock.
+#[test]
+fn a_line_whose_head_lost_its_slot_moves_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // The file's layout (index_turns.rs): word 0 the magic, 1 the next
+    // ticket, 2 the served one, 3 when it was served (0: long ago), slots
+    // from word 64, one per ticket modulo the ring (976): `ticket << 1 | done`.
+    let (ring, next) = (976u64, 100_000u64);
+    let mut words = vec![0u64; 16 * 1024 / 8];
+    words[0] = 0x6b74_7572_6e73_0001;
+    words[1] = next;
+    words[2] = next - ring - 200;
+    for ticket in next - ring..next {
+        words[64 + (ticket % ring) as usize] = ticket << 1 | 1;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    std::fs::write(dir.path().join("index.db-turns"), bytes).unwrap();
+    let path = index(dir.path());
+    let held = holder(&path);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let patient = writer(&path, 1, Duration::from_secs(20), &got);
+    tickets_taken(&path, next + 1);
+    let freed = Instant::now();
+    drop(held);
+    let locked = patient
+        .join()
+        .unwrap()
+        .expect("the writer behind tickets that lost their slots still gets the lock");
+    let waited = locked.duration_since(freed);
+    assert!(
+        waited < Duration::from_secs(2),
+        "the tickets that lost their slots cost a stale-head wait each ({waited:?})"
+    );
 }
 
 /// A turns file of another layout turns the turns off for that index; its

@@ -24,7 +24,6 @@
 //! A seeding with no daemon of its engine yet starts one of its own, which
 //! the next daemon replaces.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -157,12 +156,23 @@ pub(crate) fn epoch_for(cache_dir: &Path, identity: &str) -> Option<i64> {
 }
 
 /// The blobs a seeding may copy: those of the entries the running engine
-/// stored or hit ([`Reached::of`]).
+/// stored or hit ([`Reached::of`]), asked of the index one blob at a time as
+/// the seeding meets them ([`kache_store::BlobReach`]) and remembered.
 #[derive(Debug, Default)]
 pub(crate) struct Reached {
-    blobs: HashSet<String>,
+    reach: Option<kache_store::BlobReach>,
+    asked: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    /// Held while the index is asked, one question at a time (its
+    /// connection is one): a thread that waited for its turn finds the
+    /// answer another asked for meanwhile ([`Self::holds`]).
+    turn: std::sync::Mutex<()>,
     #[cfg(test)]
     every: bool,
+    /// Questions put to the index, and how long each takes on top.
+    #[cfg(test)]
+    questions: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    slow: std::time::Duration,
 }
 
 impl Reached {
@@ -178,12 +188,15 @@ impl Reached {
     }
 
     /// The blobs of the entries stored or hit from `since` (unix seconds) on.
+    /// Nothing is read here: reading them all at once took 35-60 s on the
+    /// build machine's index under load, past the deadline that lets a
+    /// seeding read its donor's unit graph, so seedings went unnarrowed and
+    /// their 60 s limit cut them short.
     pub(crate) fn accessed_since(store: &crate::store::Store, since: i64) -> Self {
-        match store.blobs_accessed_since(since) {
-            Ok(blobs) => Self {
-                blobs,
-                #[cfg(test)]
-                every: false,
+        match store.blob_reach(since) {
+            Ok(reach) => Self {
+                reach: Some(reach),
+                ..Self::default()
             },
             Err(error) => {
                 tracing::debug!(
@@ -204,24 +217,85 @@ impl Reached {
         }
     }
 
-    /// Whether the blob `hash` is one the running engine reached.
+    /// Whether the blob `hash` is one the running engine reached. A blob the
+    /// index cannot answer for counts as not reached. Each blob is asked
+    /// about once a seeding: the copy threads meet the same blobs (every
+    /// binary's empty `.rmeta`), and each that missed the answer while
+    /// another was asking asked again, one after another on the one
+    /// connection, up to four 12 s questions in one seeding.
     pub(crate) fn holds(&self, hash: &str) -> bool {
         #[cfg(test)]
         if self.every {
             return true;
         }
-        self.blobs.contains(hash)
+        let Some(reach) = &self.reach else {
+            return false;
+        };
+        if let Some(held) = self.answers().get(hash) {
+            return *held;
+        }
+        let _turn = self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = self.answers().get(hash) {
+            return *held;
+        }
+        #[cfg(test)]
+        {
+            self.questions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(self.slow);
+        }
+        let held = reach.accessed(hash).unwrap_or_else(|error| {
+            tracing::debug!("could not ask the index whether {hash} was reached: {error:#}");
+            false
+        });
+        self.answers().insert(hash.to_owned(), held);
+        held
     }
 
-    /// How many blobs it holds.
+    /// How many of the blobs asked about the running engine reached.
     pub(crate) fn len(&self) -> usize {
-        self.blobs.len()
+        self.answers().values().filter(|held| **held).count()
+    }
+
+    fn answers(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, bool>> {
+        self.asked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copy threads that meet the same blob at once ask the index about it
+    /// once: the others wait for that answer instead of asking again.
+    #[test]
+    fn threads_meeting_one_blob_at_once_ask_the_index_once() {
+        let cache = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::Store::open(&crate::test_support::test_config(cache.path().into()))
+                .unwrap();
+        let mut reached = Reached::accessed_since(&store, 0);
+        assert!(reached.reach.is_some());
+        reached.slow = std::time::Duration::from_millis(200);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(!reached.holds("0000"));
+                });
+            }
+        });
+        assert_eq!(
+            reached.questions.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
 
     /// A daemon keeps an epoch a daemon of its engine started, so what it
     /// stored or hit before a restart still counts; another engine's, or one

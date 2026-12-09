@@ -294,6 +294,21 @@ pub struct BuildEvent {
     /// `serde(default)`, no schema bump.
     #[serde(default)]
     pub restore_copy_other_bytes: u64,
+    /// Bytes restored by copy by design for writable outputs (metadata a later
+    /// step rewrites in place), with no reflink. `serde(default)`, no schema
+    /// bump.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restore_copy_writable_bytes: u64,
+    /// Bytes restored by copy by design for files that run or load
+    /// (executables, test programs, dynamic libraries), with no reflink.
+    /// `serde(default)`, no schema bump.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restore_copy_executable_bytes: u64,
+    /// The part of `restore_copy_exclusive_bytes` that belongs to loadable
+    /// files restored as `ExecutableHardlink` (the rest is plain hardlink
+    /// kinds). `serde(default)`, no schema bump.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restore_copy_exclusive_executable_bytes: u64,
     /// Why kache passed the invocation through instead of caching it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub passthrough_reason: String,
@@ -536,6 +551,10 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -709,6 +728,9 @@ impl BuildEvent {
             restore_copy_permission_bytes: 0,
             restore_copy_exclusive_bytes: 0,
             restore_copy_other_bytes: 0,
+            restore_copy_writable_bytes: 0,
+            restore_copy_executable_bytes: 0,
+            restore_copy_exclusive_executable_bytes: 0,
             passthrough_reason: String::new(),
             skip_reason: String::new(),
             store_error: String::new(),

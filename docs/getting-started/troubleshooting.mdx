@@ -67,6 +67,21 @@ On older releases, or if validation reports a missing or invalid preserved
 script, use the package cleanup below. Do not copy a client or symlink an
 arbitrary engine into an old runtime pin: the client and engine must come from the same release.
 
+## A build script fails with os error 193 or 1392 on Windows
+
+A power loss while Kache installed a build-script launcher can leave that
+launcher, or the script it runs, empty or zero-filled. Cargo then fails every
+build with `%1 is not a valid Win32 application. (os error 193)` or `The file
+or directory is corrupted and unreadable. (os error 1392)`. Run:
+
+```sh
+kache doctor --repair-build-scripts target
+cargo build
+```
+
+On Windows this removes only such emptied launchers and scripts, so Cargo
+compiles those build scripts again and Kache installs whole launchers.
+
 ## Repair an invalid build-script launcher
 
 For a missing or invalid preserved build script, or a recursive chain of Kache

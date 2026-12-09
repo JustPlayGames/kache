@@ -1,10 +1,15 @@
 //! Daemon-side compaction of `index.db`, a step of [`crate::maintenance`].
 //!
-//! The index keeps `auto_vacuum` off, so pages freed by a migration or a
-//! prune stay in the file until a VACUUM. The daemon runs that VACUUM when
-//! the machine looks quiet, with a bounded fallback for hosts that never are.
+//! An index whose `auto_vacuum` is off keeps the pages a migration or a
+//! prune freed until a VACUUM. The daemon runs that VACUUM when the machine
+//! looks quiet, with a bounded fallback for hosts that never are, and every
+//! VACUUM leaves the index incremental (a new one starts so). An incremental
+//! index is trimmed at each check instead, and briefly by a stopping daemon,
+//! in short steps that need no quiet moment
+//! ([`kache_store::file_hash::FileHashCache::trim_index`]). A quiet machine
+//! also VACUUMs an index that is not incremental yet, once.
 
-use crate::cache_key::{IndexCompaction, IndexPageStats};
+use crate::cache_key::{IndexCompaction, IndexPageStats, IndexTrim, TrimLimits, TrimStop, Trimmed};
 use crate::config::Config;
 use crate::maintenance::{Trigger, is_quiet, unix_now_secs};
 use crate::store::Store;
@@ -22,12 +27,41 @@ pub(crate) const FORCE_MAX_LIVE_BYTES: u64 = 1 << 30;
 /// lock for the whole rewrite, and a build that starts meanwhile waits on it.
 /// Above this the file is left to `kache doctor --repair`.
 pub(crate) const QUIET_MAX_LIVE_BYTES: u64 = 8 << 30;
+/// When a check trims an incremental index. The tests' indexes are small.
+#[cfg(not(test))]
+const TRIM_LIMITS: TrimLimits = TrimLimits::DEFAULT;
+#[cfg(test)]
+const TRIM_LIMITS: TrimLimits = TrimLimits {
+    start: 16 << 20,
+    keep: 4 << 20,
+    step: 16 << 20,
+    step_time: Duration::from_secs(3600),
+};
+/// How long one check trims an incremental index, its pauses included.
+#[cfg(not(test))]
+const TRIM_BUDGET: Duration = Duration::from_secs(8);
+/// How long a stopping daemon trims, yielding at once to any writer, as its
+/// compaction does.
+#[cfg(not(test))]
+const SHUTDOWN_TRIM_BUDGET: Duration = Duration::from_secs(2);
+/// The tests' trims run to their end under any suite load; kache-store's own
+/// tests hold the budget.
+#[cfg(test)]
+const TRIM_BUDGET: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const SHUTDOWN_TRIM_BUDGET: Duration = TRIM_BUDGET;
+/// How long a trim step waits for the write lock before the trim stops: a
+/// writer that holds it longer is a build's, which goes first.
+const TRIM_BUSY_WAIT: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// No compile permits held and no recent request.
     Quiet,
     /// Over the threshold for [`FORCE_AFTER`] with a small live index.
     Forced,
+    /// Quiet, with an index that is not incremental yet: one VACUUM makes it
+    /// so, whatever its freelist.
+    ToIncremental,
 }
 
 impl Mode {
@@ -35,6 +69,7 @@ impl Mode {
         match self {
             Mode::Quiet => "quiet",
             Mode::Forced => "forced",
+            Mode::ToIncremental => "quiet, to incremental",
         }
     }
 
@@ -42,7 +77,7 @@ impl Mode {
     /// like any other writer, or a busy host would never get through.
     fn busy_timeout_ms(self) -> u32 {
         match self {
-            Mode::Quiet => 0,
+            Mode::Quiet | Mode::ToIncremental => 0,
             Mode::Forced => 5000,
         }
     }
@@ -54,9 +89,12 @@ pub(crate) enum SkipReason {
     Busy,
     /// The permit slots could not be read.
     UnknownLoad,
-    /// The live index is above the cap for the mode that would run:
-    /// [`QUIET_MAX_LIVE_BYTES`] or [`FORCE_MAX_LIVE_BYTES`].
+    /// The live index is above [`QUIET_MAX_LIVE_BYTES`], so not even a quiet
+    /// machine rewrites it.
     TooLarge,
+    /// The live index is above [`FORCE_MAX_LIVE_BYTES`], the most a busy
+    /// machine (or a stopping daemon) rewrites: a quiet moment will.
+    AboveForcedCap,
     /// A GC holds `gc.lock`; the two must not overlap.
     GcRunning,
 }
@@ -68,6 +106,9 @@ impl SkipReason {
             SkipReason::UnknownLoad => "build load is unknown",
             SkipReason::TooLarge => {
                 "live index is too large to rewrite unattended; run `kache doctor --repair`"
+            }
+            SkipReason::AboveForcedCap => {
+                "live index is above what a busy machine rewrites; waiting for a quiet moment"
             }
             SkipReason::GcRunning => "a GC holds gc.lock",
         }
@@ -109,12 +150,22 @@ pub(crate) fn decide(
         if live_bytes <= FORCE_MAX_LIVE_BYTES {
             return Decision::Run(Mode::Forced);
         }
-        return Decision::Skip(SkipReason::TooLarge);
+        return Decision::Skip(above_forced_cap(live_bytes));
     }
     Decision::Skip(match permits {
         None => SkipReason::UnknownLoad,
         Some(_) => SkipReason::Busy,
     })
+}
+
+/// Why an index above the forced cap waits: for a quiet moment, or, above
+/// the quiet cap too, for a repair that no moment brings.
+fn above_forced_cap(live_bytes: u64) -> SkipReason {
+    if live_bytes > QUIET_MAX_LIVE_BYTES {
+        SkipReason::TooLarge
+    } else {
+        SkipReason::AboveForcedCap
+    }
 }
 
 /// The decision at daemon shutdown. The shutdown request itself just
@@ -125,7 +176,7 @@ pub(crate) fn decide_at_shutdown(
     live_bytes: u64,
 ) -> Decision {
     if over_threshold && live_bytes > FORCE_MAX_LIVE_BYTES {
-        return Decision::Skip(SkipReason::TooLarge);
+        return Decision::Skip(above_forced_cap(live_bytes));
     }
     decide(
         over_threshold,
@@ -134,6 +185,20 @@ pub(crate) fn decide_at_shutdown(
         Duration::ZERO,
         live_bytes,
     )
+}
+
+/// Whether a periodic check VACUUMs an index that is not incremental and
+/// needs no compaction: only on a quiet machine, under the quiet cap.
+pub(crate) fn decide_conversion(
+    permits: Option<u32>,
+    since_last_request: Duration,
+    live_bytes: u64,
+) -> Decision {
+    if is_quiet(permits, since_last_request) && live_bytes <= QUIET_MAX_LIVE_BYTES {
+        Decision::Run(Mode::ToIncremental)
+    } else {
+        Decision::NotNeeded
+    }
 }
 
 impl Trigger<'_> {
@@ -211,6 +276,8 @@ pub(crate) enum Outcome {
         result: IndexCompaction,
         elapsed: Duration,
     },
+    /// A trim of an incremental index ran its steps.
+    Trimmed(Trimmed),
 }
 
 impl Outcome {
@@ -220,7 +287,15 @@ impl Outcome {
         match self {
             Outcome::NotNeeded => false,
             Outcome::Skipped(reason) => matches!(reason, SkipReason::TooLarge),
+            // A conversion is no compaction anything waits on: it retries
+            // at the next quiet moment without a word.
+            Outcome::Attempted {
+                mode: Mode::ToIncremental,
+                result: IndexCompaction::InsufficientSpace { .. } | IndexCompaction::Busy,
+                ..
+            } => false,
             Outcome::Attempted { .. } => true,
+            Outcome::Trimmed(trimmed) => trimmed.steps > 0,
         }
     }
 
@@ -257,6 +332,22 @@ impl Outcome {
                     }
                 }
             }
+            Outcome::Trimmed(trimmed) => {
+                const MIB: u64 = 1 << 20;
+                let stop = match trimmed.stop {
+                    TrimStop::Done => "done",
+                    TrimStop::Budget => "budget spent, the next check goes on",
+                    TrimStop::Busy => "the index was busy, the next check goes on",
+                };
+                format!(
+                    "index trimmed: {} MiB of free pages returned in {} steps (longest {} ms); {} MiB free of {} MiB ({stop})",
+                    trimmed.freed_bytes() / MIB,
+                    trimmed.steps,
+                    trimmed.longest.as_millis(),
+                    trimmed.after.free_bytes() / MIB,
+                    trimmed.after.file_bytes() / MIB,
+                )
+            }
         }
     }
 }
@@ -282,17 +373,24 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
     let store = Store::open(config)?;
     let index = store.file_hash_cache();
     let stats = index.index_page_stats()?;
+    if index.index_is_incremental()? && !quiet_vacuum(cache_dir, trigger, &stats) {
+        // Steps need no quiet moment and never a VACUUM.
+        clear_state(cache_dir);
+        return trim(&store, trigger);
+    }
     let over_for = if stats.should_compact() {
         observe_over_threshold(cache_dir, now)
     } else {
         Duration::ZERO
     };
     let decide = || {
-        trigger.decide(
-            &stats,
-            crate::scheduler::permits_in_use(cache_dir),
-            over_for,
-        )
+        let permits = crate::scheduler::permits_in_use(cache_dir);
+        match trigger.decide(&stats, permits, over_for) {
+            Decision::NotNeeded if matches!(trigger, Trigger::Periodic(_)) => {
+                decide_conversion(permits, trigger.idle_for(), stats.live_bytes())
+            }
+            decision => decision,
+        }
     };
     if let Err(outcome) = settle(cache_dir, decide()) {
         return Ok(outcome);
@@ -309,7 +407,10 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
         &index.db(),
         std::time::Duration::from_millis(mode.busy_timeout_ms().into()),
     )?;
-    let result = index.compact_index()?;
+    let result = match mode {
+        Mode::ToIncremental => index.compact_index_to_incremental()?,
+        Mode::Quiet | Mode::Forced => index.compact_index()?,
+    };
     if matches!(
         result,
         IndexCompaction::Compacted { .. }
@@ -323,6 +424,48 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
         result,
         elapsed: started.elapsed(),
     })
+}
+
+/// Whether a quiet machine VACUUMs an incremental index rather than trim
+/// it: a sparse one under the quiet cap, which a VACUUM rewrites in seconds
+/// and the trims' paced steps over hours (a 5 GB freelist).
+fn quiet_vacuum(cache_dir: &Path, trigger: Trigger<'_>, stats: &IndexPageStats) -> bool {
+    matches!(trigger, Trigger::Periodic(_))
+        && stats.should_compact()
+        && stats.live_bytes() <= QUIET_MAX_LIVE_BYTES
+        && is_quiet(
+            crate::scheduler::permits_in_use(cache_dir),
+            trigger.idle_for(),
+        )
+}
+
+/// Trim an incremental index once no GC runs. Its steps are short write
+/// transactions, so it does not hold `gc.lock`: `kache gc` and the sweeps
+/// that skip while it is held run meanwhile. A stopping daemon trims briefly
+/// and yields at once to a writer.
+fn trim(store: &Store, trigger: Trigger<'_>) -> anyhow::Result<Outcome> {
+    let index = store.file_hash_cache();
+    if index.index_page_stats()?.free_bytes() < TRIM_LIMITS.start {
+        return Ok(Outcome::NotNeeded);
+    }
+    if store.try_gc_lock()?.is_none() {
+        return Ok(Outcome::Skipped(SkipReason::GcRunning));
+    }
+    let (budget, busy_wait) = match trigger {
+        Trigger::Periodic(_) => (TRIM_BUDGET, TRIM_BUSY_WAIT),
+        Trigger::Shutdown => (SHUTDOWN_TRIM_BUDGET, Duration::ZERO),
+    };
+    kache_store::set_index_busy_wait(&index.db(), busy_wait)?;
+    let trimmed = match index.trim_index(budget, TRIM_LIMITS)? {
+        IndexTrim::Trimmed(trimmed) => trimmed,
+        IndexTrim::NotIncremental | IndexTrim::NotNeeded => return Ok(Outcome::NotNeeded),
+    };
+    if trimmed.steps > 0 {
+        // The file shrinks once a checkpoint copies the steps' pages. The
+        // daemon's own passive one runs every 2 s, a stopped daemon's never.
+        let _ = store.checkpoint_wal();
+    }
+    Ok(Outcome::Trimmed(trimmed))
 }
 
 /// One compaction attempt. Blocking: call from `spawn_blocking`. Errors are
@@ -429,7 +572,12 @@ mod tests {
             assert_eq!(busy(permits, Duration::MAX, 0), Decision::Run(Mode::Forced));
             assert_eq!(
                 busy(permits, FORCE_AFTER, FORCE_CAP + 1),
-                Decision::Skip(SkipReason::TooLarge)
+                Decision::Skip(SkipReason::AboveForcedCap)
+            );
+            assert_eq!(
+                busy(permits, FORCE_AFTER, QUIET_MAX_LIVE_BYTES + 1),
+                Decision::Skip(SkipReason::TooLarge),
+                "only a repair rewrites what no quiet moment may"
             );
         }
         assert_eq!(
@@ -458,6 +606,10 @@ mod tests {
         );
         assert_eq!(
             decide_at_shutdown(true, Some(0), FORCE_CAP + 1),
+            Decision::Skip(SkipReason::AboveForcedCap)
+        );
+        assert_eq!(
+            decide_at_shutdown(true, Some(0), QUIET_MAX_LIVE_BYTES + 1),
             Decision::Skip(SkipReason::TooLarge)
         );
         assert_eq!(
@@ -516,7 +668,7 @@ mod tests {
         assert!(huge.should_compact() && huge.live_bytes() > FORCE_CAP);
         assert_eq!(
             Trigger::Shutdown.decide(&huge, Some(0), Duration::ZERO),
-            Decision::Skip(SkipReason::TooLarge)
+            Decision::Skip(SkipReason::AboveForcedCap)
         );
     }
 
@@ -524,18 +676,21 @@ mod tests {
     fn modes_and_reasons_have_distinct_labels() {
         assert_eq!(Mode::Quiet.label(), "quiet");
         assert_eq!(Mode::Forced.label(), "forced");
+        assert_eq!(Mode::ToIncremental.label(), "quiet, to incremental");
         assert_eq!(Mode::Quiet.busy_timeout_ms(), 0);
+        assert_eq!(Mode::ToIncremental.busy_timeout_ms(), 0);
         assert_eq!(Mode::Forced.busy_timeout_ms(), 5000);
         let labels: std::collections::HashSet<_> = [
             SkipReason::Busy,
             SkipReason::UnknownLoad,
             SkipReason::TooLarge,
+            SkipReason::AboveForcedCap,
             SkipReason::GcRunning,
         ]
         .map(SkipReason::label)
         .into_iter()
         .collect();
-        assert_eq!(labels.len(), 4);
+        assert_eq!(labels.len(), 5);
         assert!(labels.iter().all(|label| !label.is_empty()));
     }
 
@@ -546,6 +701,15 @@ mod tests {
         assert!(!Outcome::Skipped(SkipReason::UnknownLoad).is_noteworthy());
         assert!(!Outcome::Skipped(SkipReason::GcRunning).is_noteworthy());
         assert!(Outcome::Skipped(SkipReason::TooLarge).is_noteworthy());
+        // A quiet moment cures it: no line every five minutes.
+        assert!(!Outcome::Skipped(SkipReason::AboveForcedCap).is_noteworthy());
+        let busy = |mode| Outcome::Attempted {
+            mode,
+            result: IndexCompaction::Busy,
+            elapsed: Duration::ZERO,
+        };
+        assert!(busy(Mode::Quiet).is_noteworthy());
+        assert!(!busy(Mode::ToIncremental).is_noteworthy());
         assert_eq!(Outcome::NotNeeded.describe(), "index compaction not needed");
         assert_eq!(
             Outcome::Skipped(SkipReason::GcRunning).describe(),
@@ -632,23 +796,35 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
 
-    /// A store whose index holds 80 MiB of dropped rows and little else.
+    /// A store whose index is not incremental (one made before a new index
+    /// started so) and holds `mib` MiB of dropped rows and little else.
     #[cfg(unix)]
-    fn sparse_store(dir: &Path) -> Config {
+    fn old_store(dir: &Path, mib: u64) -> Config {
         let config = crate::test_support::test_config(dir.to_path_buf());
+        std::fs::create_dir_all(&config.cache_dir).unwrap();
+        let db = rusqlite::Connection::open(config.cache_dir.join("index.db")).unwrap();
+        db.execute_batch("CREATE TABLE legacy(payload BLOB);").unwrap();
+        drop(db);
         let index_path = {
             let store = Store::open(&config).unwrap();
+            assert!(!store.file_hash_cache().index_is_incremental().unwrap());
             let path = store.file_hash_cache().db().path().unwrap().to_string();
             PathBuf::from(path)
         };
         let db = rusqlite::Connection::open(&index_path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE legacy(payload BLOB);
-             INSERT INTO legacy VALUES (zeroblob(83886080));
+        db.execute_batch(&format!(
+            "INSERT INTO legacy VALUES (zeroblob({}));
              DROP TABLE legacy;",
-        )
+            mib << 20
+        ))
         .unwrap();
         config
+    }
+
+    /// [`old_store`] with 80 MiB of dropped rows.
+    #[cfg(unix)]
+    fn sparse_store(dir: &Path) -> Config {
+        old_store(dir, 80)
     }
 
     #[cfg(unix)]
@@ -858,5 +1034,147 @@ mod tests {
         // The lock was released: a GC can run.
         let store = Store::open(&config).unwrap();
         assert!(store.try_gc_lock().unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_quiet_machine_makes_an_old_index_incremental_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = old_store(dir.path(), 0);
+        let incremental = || {
+            Store::open(&config)
+                .unwrap()
+                .file_hash_cache()
+                .index_is_incremental()
+                .unwrap()
+        };
+        let fresh = RequestClock::new();
+        assert_eq!(
+            attempt(&config, Trigger::Periodic(&fresh), NOW).unwrap(),
+            Outcome::NotNeeded,
+            "a busy machine waits for a quiet moment"
+        );
+        assert_eq!(
+            attempt(&config, Trigger::Shutdown, NOW).unwrap(),
+            Outcome::NotNeeded,
+            "a stopping daemon does not convert"
+        );
+        assert!(!incremental());
+
+        let clock = idle_clock();
+        let outcome = attempt(&config, Trigger::Periodic(&clock), NOW).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Attempted {
+                    mode: Mode::ToIncremental,
+                    result: IndexCompaction::Compacted { .. },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(outcome.is_noteworthy());
+        assert!(incremental());
+        assert_eq!(
+            attempt(&config, Trigger::Periodic(&clock), NOW).unwrap(),
+            Outcome::NotNeeded
+        );
+        assert!(!state_path(dir.path()).exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_busy_machine_trims_an_incremental_index_in_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().to_path_buf());
+        let store = Store::open(&config).unwrap();
+        assert!(
+            store.file_hash_cache().index_is_incremental().unwrap(),
+            "a new index starts incremental"
+        );
+        store
+            .file_hash_cache()
+            .db()
+            .execute_batch(
+                "CREATE TABLE legacy(payload BLOB);
+                 INSERT INTO legacy VALUES (zeroblob(41943040));
+                 DROP TABLE legacy;",
+            )
+            .unwrap();
+        let free = store.file_hash_cache().index_page_stats().unwrap().free_bytes();
+        assert!(free >= 40 << 20);
+        let permit = hold_permit(&config);
+        let fresh = RequestClock::new();
+
+        let gc_lock = store.try_gc_lock().unwrap().unwrap();
+        assert_eq!(
+            attempt(&config, Trigger::Periodic(&fresh), NOW).unwrap(),
+            Outcome::Skipped(SkipReason::GcRunning)
+        );
+        drop(gc_lock);
+
+        let writer = rusqlite::Connection::open(config.cache_dir.join("index.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let outcome = attempt(&config, Trigger::Periodic(&fresh), NOW).unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "a trim waits {TRIM_BUSY_WAIT:?} for the lock, not a wrapper's wait"
+        );
+        let Outcome::Trimmed(waited) = outcome else {
+            panic!("a held write lock stops the trim: {outcome:?}");
+        };
+        assert_eq!((waited.stop, waited.steps), (TrimStop::Busy, 0));
+        assert!(waited.longest.is_zero() && !outcome.is_noteworthy());
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        let outcome = attempt(&config, Trigger::Periodic(&fresh), NOW).unwrap();
+        let Outcome::Trimmed(trimmed) = outcome else {
+            panic!("an incremental index needs no quiet moment: {outcome:?}");
+        };
+        assert_eq!(trimmed.stop, TrimStop::Done);
+        assert!(trimmed.steps > 0);
+        assert_eq!(trimmed.after.free_bytes(), TRIM_LIMITS.keep);
+        assert!(outcome.is_noteworthy());
+        assert!(outcome.describe().starts_with("index trimmed: "), "{}", outcome.describe());
+        assert_eq!(
+            attempt(&config, Trigger::Periodic(&fresh), NOW).unwrap(),
+            Outcome::NotNeeded
+        );
+        assert!(!state_path(dir.path()).exists());
+        drop(permit);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_quiet_machine_vacuums_a_sparse_incremental_index_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().to_path_buf());
+        let store = Store::open(&config).unwrap();
+        store
+            .file_hash_cache()
+            .db()
+            .execute_batch(
+                "CREATE TABLE legacy(payload BLOB);
+                 INSERT INTO legacy VALUES (zeroblob(83886080));
+                 DROP TABLE legacy;",
+            )
+            .unwrap();
+        let idle = idle_clock();
+        let outcome = attempt(&config, Trigger::Periodic(&idle), NOW).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Attempted {
+                    mode: Mode::Quiet,
+                    result: IndexCompaction::Compacted { .. },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(index_len(&config) < 8 << 20);
+        assert!(store.file_hash_cache().index_is_incremental().unwrap());
     }
 }

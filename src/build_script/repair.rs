@@ -14,6 +14,9 @@ struct Record {
     profile: PathBuf,
     directory: PathBuf,
     permissions: std::fs::Permissions,
+    /// The launcher, when a power loss left it empty or zero-filled, and its
+    /// mode: written again with this kache's launcher.
+    emptied_launcher: Option<(PathBuf, std::fs::Permissions)>,
 }
 
 struct RepairLock(std::fs::File);
@@ -42,6 +45,9 @@ fn acquire_lock(path: &Path) -> Result<RepairLock> {
 
 /// Refresh only validated launcher records, without modifying old runtime pins
 /// or preserved scripts. Ordinary builds retain their existing pinned runtime.
+/// A record a power loss tore is written again for the one script preserved
+/// beside it, held to the same checks, and a launcher it left empty or
+/// zero-filled gets this kache's launcher again.
 pub(crate) fn run(config: &crate::config::Config, target: &Path) -> Result<usize> {
     let engine = std::env::current_exe().context("locating the running Kache engine")?;
     repair_with_engine(config, target, &engine)
@@ -154,7 +160,16 @@ fn repair_with_scan(
             b"\0",
         ]
         .concat();
+        if let Some((launcher, permissions)) = &record.emptied_launcher {
+            // Renamed over the emptied file: ext4 and btrfs write its bytes
+            // before the rename reaches the disk.
+            let mut staged = tempfile::NamedTempFile::new_in(&record.directory)?;
+            staged.write_all(super::LAUNCHER)?;
+            staged.as_file().set_permissions(permissions.clone())?;
+            staged.persist(launcher).map_err(|error| error.error)?;
+        }
         if replacement == record.bytes {
+            changed += usize::from(record.emptied_launcher.is_some());
             continue;
         }
         let mut staged = tempfile::NamedTempFile::new_in(&record.directory)?;
@@ -194,34 +209,43 @@ fn read_record(directory: &Path, profile: &Path) -> Result<Record> {
     std::fs::File::open(&path)?
         .take(16_384)
         .read_to_end(&mut bytes)?;
-    let fields = bytes.split(|&byte| byte == 0).collect::<Vec<_>>();
-    let (real, pin, to_profile) = match fields.as_slice() {
-        [real, pin, b""] => (*real, *pin, None),
-        [real, pin, to_profile, b""] => (*real, *pin, Some(*to_profile)),
-        _ => anyhow::bail!("invalid launcher record: {}", path.display()),
+    let expected = super::relative_to_ancestor(directory, profile)
+        .context("invalid Cargo launcher directory")?;
+    let real = if super::torn_record(&bytes) {
+        // A power loss left the record empty, zero-filled or cut short: the
+        // one script kache preserved here names it again, and every check
+        // below still holds it to its launcher and recorded identity.
+        preserved_name(directory)?
+    } else {
+        let fields = bytes.split(|&byte| byte == 0).collect::<Vec<_>>();
+        let (real, pin, to_profile) = match fields.as_slice() {
+            [real, pin, b""] => (*real, *pin, None),
+            [real, pin, to_profile, b""] => (*real, *pin, Some(*to_profile)),
+            _ => anyhow::bail!("invalid launcher record: {}", path.display()),
+        };
+        let relative = Path::new(std::ffi::OsStr::from_bytes(pin));
+        let parts = relative.components().collect::<Vec<_>>();
+        ensure!(
+            matches!(parts.as_slice(), [Component::Normal(shims), Component::Normal(hash), Component::Normal(name)]
+            if *shims == SHIM_DIR && *name == "kache" && hash.as_bytes().len() == 32
+                && hash.as_bytes().iter().all(u8::is_ascii_hexdigit)),
+            "launcher record names a foreign runtime pin"
+        );
+        let actual = to_profile
+            .filter(|path| !path.is_empty())
+            .unwrap_or(b"../../");
+        ensure!(
+            actual == expected.as_bytes(),
+            "launcher record leaves its Cargo profile"
+        );
+        real.to_vec()
     };
+    let real = real.as_slice();
     ensure!(
         real.ends_with(REAL_SUFFIX.as_bytes())
             && !real.contains(&b'/')
             && (real.starts_with(b"build_script_") || real.starts_with(b"build-script-")),
         "launcher record names a foreign preserved script"
-    );
-    let relative = Path::new(std::ffi::OsStr::from_bytes(pin));
-    let parts = relative.components().collect::<Vec<_>>();
-    ensure!(
-        matches!(parts.as_slice(), [Component::Normal(shims), Component::Normal(hash), Component::Normal(name)]
-        if *shims == SHIM_DIR && *name == "kache" && hash.as_bytes().len() == 32
-            && hash.as_bytes().iter().all(u8::is_ascii_hexdigit)),
-        "launcher record names a foreign runtime pin"
-    );
-    let expected = super::relative_to_ancestor(directory, profile)
-        .context("invalid Cargo launcher directory")?;
-    let actual = to_profile
-        .filter(|path| !path.is_empty())
-        .unwrap_or(b"../../");
-    ensure!(
-        actual == expected.as_bytes(),
-        "launcher record leaves its Cargo profile"
     );
     let real_path = directory.join(std::ffi::OsStr::from_bytes(real));
     let real_metadata = std::fs::symlink_metadata(&real_path)?;
@@ -244,8 +268,11 @@ fn read_record(directory: &Path, profile: &Path) -> Result<Record> {
         launcher_bytes.len() <= 131_072,
         "Kache native launcher exceeds 128 KiB"
     );
+    // Empty or zero-filled: a power loss took its bytes (target seeding
+    // copies it without `fsync`), and nothing but a launcher stood here.
+    let emptied = launcher_bytes.iter().all(|&byte| byte == 0);
     ensure!(
-        launcher_abi(&launcher_bytes),
+        emptied || launcher_abi(&launcher_bytes),
         "record does not belong to a Kache native launcher"
     );
     let action = directory.join(std::ffi::OsStr::from_bytes(
@@ -279,7 +306,28 @@ fn read_record(directory: &Path, profile: &Path) -> Result<Record> {
         profile: profile.to_path_buf(),
         directory: directory.to_path_buf(),
         permissions: metadata.permissions(),
+        emptied_launcher: emptied.then(|| (launcher, launcher_metadata.permissions())),
     })
+}
+
+/// The name of the one preserved script in `directory`, for a launch record
+/// a power loss tore: none or several leave nothing to name it by.
+fn preserved_name(directory: &Path) -> Result<Vec<u8>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_bytes().ends_with(REAL_SUFFIX.as_bytes()) && entry.file_type()?.is_file() {
+            names.push(name.as_bytes().to_vec());
+        }
+    }
+    match <[Vec<u8>; 1]>::try_from(names) {
+        Ok([name]) => Ok(name),
+        Err(_) => anyhow::bail!(
+            "torn launcher record without one preserved script: {}",
+            directory.display()
+        ),
+    }
 }
 
 fn launcher_abi(bytes: &[u8]) -> bool {
@@ -535,6 +583,101 @@ mod tests {
                     .count(),
                 1
             );
+        }
+    }
+
+    /// A power loss can leave a launch record empty, zero-filled or cut
+    /// short. Repair writes it again for the one script preserved beside it,
+    /// which still has to match its launcher and recorded identity; with no
+    /// single such script it still refuses the whole batch.
+    #[test]
+    fn a_torn_record_is_written_again_for_its_preserved_script() {
+        for per_unit in [false, true] {
+            let fixture = Fixture::new(per_unit);
+            let written = std::fs::read(&fixture.record).unwrap();
+            for torn in [&b""[..], &[0; 108][..], &written[..9]] {
+                std::fs::write(&fixture.record, torn).unwrap();
+                assert_eq!(fixture.repair().unwrap(), 1, "{per_unit} {torn:?}");
+                let record = read_record(&fixture.directory, &fixture.profile).unwrap();
+                assert_eq!(
+                    record.real_name,
+                    fixture.real.file_name().unwrap().as_bytes()
+                );
+                let to_profile =
+                    super::super::relative_to_ancestor(&fixture.directory, &fixture.profile)
+                        .unwrap();
+                assert!(
+                    record
+                        .bytes
+                        .ends_with(format!("\0{to_profile}\0").as_bytes()),
+                    "{:?}",
+                    String::from_utf8_lossy(&record.bytes)
+                );
+                assert_eq!(
+                    std::fs::metadata(&fixture.record)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o640
+                );
+            }
+            let output = crate::test_support::output_retrying_etxtbsy(
+                std::process::Command::new(&fixture.launcher).env_remove("OUT_DIR"),
+            )
+            .unwrap();
+            assert_eq!(output.stdout, b"current engine\n", "{per_unit}");
+        }
+
+        for extra in [None, Some("build_script_other.kache-real")] {
+            let fixture = Fixture::new(false);
+            std::fs::write(&fixture.record, b"").unwrap();
+            match extra {
+                Some(name) => kache_fs::testutil::write_executable(
+                    &fixture.directory.join(name),
+                    "#!/bin/sh\n",
+                ),
+                None => std::fs::remove_file(&fixture.real).unwrap(),
+            }
+            assert!(fixture.repair().is_err(), "{extra:?}");
+            assert_eq!(std::fs::read(&fixture.record).unwrap(), b"");
+        }
+    }
+
+    /// A power loss can leave a launcher empty or zero-filled (target
+    /// seeding copies it without `fsync`), which Cargo cannot run ("Exec
+    /// format error"). Repair writes this kache's launcher there again when
+    /// its record and preserved script check out; a launcher with any other
+    /// bytes is still refused.
+    #[test]
+    fn an_emptied_launcher_is_written_again() {
+        for per_unit in [false, true] {
+            for (zeros, torn_record) in [(0, false), (4096, false), (0, true)] {
+                let fixture = Fixture::new(per_unit);
+                std::fs::write(&fixture.launcher, vec![0; zeros]).unwrap();
+                if torn_record {
+                    std::fs::write(&fixture.record, b"").unwrap();
+                }
+                assert_eq!(fixture.repair().unwrap(), 1, "{per_unit} {zeros}");
+                assert_eq!(
+                    std::fs::read(&fixture.launcher).unwrap(),
+                    super::super::LAUNCHER
+                );
+                assert_eq!(
+                    std::fs::metadata(&fixture.launcher)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o755
+                );
+                let output = crate::test_support::output_retrying_etxtbsy(
+                    std::process::Command::new(&fixture.launcher).env_remove("OUT_DIR"),
+                )
+                .unwrap();
+                assert_eq!(output.stdout, b"current engine\n", "{per_unit} {zeros}");
+                assert_eq!(fixture.repair().unwrap(), 0);
+            }
         }
     }
 

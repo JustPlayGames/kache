@@ -31,7 +31,7 @@ pub fn fsync_file(path: &Path) -> std::io::Result<()> {
 /// ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32) surface when a
 /// concurrent put/remove leaves the destination delete-pending or open; both
 /// clear on their own. No such transient rename error exists off Windows.
-pub(crate) fn is_transient_rename_error(e: &std::io::Error) -> bool {
+pub fn is_transient_rename_error(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
         matches!(e.raw_os_error(), Some(5) | Some(32))
@@ -76,7 +76,7 @@ fn should_retry_transient(transient: bool, attempt: u32) -> bool {
 /// retry arm is dead code on the Linux runner that scores mutants, and every
 /// mutation of the bound and the counter survives against a branch nothing
 /// can enter.
-pub(crate) fn retry_transient<T>(
+pub fn retry_transient<T>(
     mut op: impl FnMut() -> std::io::Result<T>,
     is_transient: impl Fn(&std::io::Error) -> bool,
 ) -> std::io::Result<T> {

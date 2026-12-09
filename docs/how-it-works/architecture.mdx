@@ -34,7 +34,14 @@ contents travel through pipes or shared file handles, outside control messages.
 The engine starts a missing daemon on the first cache-enabled compile. If
 preparation fails or the client's process restrictions cannot be preserved, the
 client can run the local engine. The first Commit write attempt transfers
-execution responsibility to the daemon. A later disconnect fails the invocation.
+execution responsibility to the daemon. The client compiles locally, once, if
+the daemon explicitly returns the request (it was stopping before the compile
+began, or its worker returned a cache error) while no compiler output reached
+the client, or if the daemon goes away after Commit: a daemon keeps the
+connection open until its worker has returned, and the client first removes the
+outputs the lost attempt may have left half written. A stopping daemon lets the
+compiles it accepted finish. A client that cannot negotiate the daemon's
+execution protocol uses the local engine.
 
 CLI commands and build-script launchers run in the engine.
 

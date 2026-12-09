@@ -12493,6 +12493,42 @@ fn apple_dynamic_scan_ignores_non_library_entries() {
 }
 
 #[test]
+fn apple_library_search_keys_bundles_without_an_install_name() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let dirs = [tree.out.clone(), tree.elsewhere.clone()];
+    let fold = || fold_inputs(&argv, &dirs, &[], &context).unwrap().0;
+    let library = tree.elsewhere.join("libfoo.dylib");
+    std::fs::write(
+        &library,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let only_dylib = fold();
+
+    let bundle = tree.out.join("libfoo.dylib");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    header[12..16].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&bundle, header).unwrap();
+    let (with_bundle, log) = with_key_trace(fold);
+    assert_ne!(only_dylib, with_bundle, "a bundle can shadow a later dylib");
+    assert!(
+        log.contains("[key:mylib] apple_bundle:0/libfoo.dylib"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &bundle,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    assert_ne!(with_bundle, fold(), "a dylib can provide an install name");
+}
+
+#[test]
 fn apple_dynamic_scan_preserves_system_and_nonlinking_units() {
     let tree = native_tree();
     let normalizer = PathNormalizer::empty();
@@ -26440,4 +26476,184 @@ fn a_refused_memo_commit_leaves_no_transaction_open() {
     )
     .unwrap();
     assert!(db.is_autocommit());
+}
+
+// Upstream #2088: a capped dependency keys only its emission class and
+// --check-cfg (this fork keeps no second key for rendered text).
+// Model Cargo library dependencies. Windows cdylib keys also probe and hash
+// the native MSVC linker and CRT libraries for every assertion.
+fn diagnostic_flag_base(source: &Path, extra: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "rustc".to_string(),
+        "--crate-name".to_string(),
+        "mylib".to_string(),
+        source.to_string_lossy().to_string(),
+        "--crate-type".to_string(),
+        "rlib".to_string(),
+    ];
+    args.extend(extra.iter().map(|flag| flag.to_string()));
+    args
+}
+
+#[test]
+fn silenced_lints_share_width_keys_but_keep_other_diagnostic_options() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}\n").unwrap();
+    for cap in [vec!["--cap-lints=allow"], vec!["--cap-lints", "allow"]] {
+        let key = |extra: &[&str]| {
+            let mut flags = cap.clone();
+            flags.extend_from_slice(extra);
+            key_of_flags(&diagnostic_flag_base(&source, &flags))
+        };
+        let base = key(&[]);
+        for width in ["1", "80", "120", "65535"] {
+            assert_eq!(base, key(&["--diagnostic-width", width]), "{width}");
+            assert_eq!(
+                base,
+                key(&[&format!("--diagnostic-width={width}")]),
+                "{width}"
+            );
+        }
+        for flag in ["--error-format=json", "--json=artifacts"] {
+            let other = key(&[flag]);
+            assert_ne!(base, other, "{flag}");
+            assert_eq!(other, key(&[flag, "--diagnostic-width=80"]), "{flag}");
+        }
+    }
+}
+
+#[test]
+fn capped_units_key_only_their_emission_class_and_check_cfg() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}\n").unwrap();
+    const CARGO: [&str; 2] = [
+        "--error-format=json",
+        "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+    ];
+    let key = |flags: &[&str]| key_of_flags(&diagnostic_flag_base(&source, flags));
+    let with = |base: &[&str], extra: &[&str]| {
+        let mut flags = base.to_vec();
+        flags.extend_from_slice(extra);
+        key(&flags)
+    };
+    let capped = with(&CARGO, &["--cap-lints", "allow"]);
+    // `cargo build`, `--message-format short`, an IDE asking for JSON and a
+    // profile with `-D warnings` in its rustflags.
+    for same in [
+        &["--cap-lints=allow"][..],
+        &["--json=diagnostic-short", "--cap-lints=allow"][..],
+        &["--cap-lints=allow", "-D", "warnings"][..],
+        &[
+            "-Awarnings",
+            "--cap-lints=allow",
+            "--warn=unused",
+            "-Fmissing_docs",
+        ][..],
+        &["--cap-lints=allow", "--diagnostic-width=80"][..],
+    ] {
+        assert_eq!(capped, with(&CARGO, same), "{same:?}");
+    }
+    let text = key(&["--cap-lints=allow"]);
+    for same in [
+        &["--cap-lints=allow", "--error-format=human"][..],
+        &[
+            "--error-format=short",
+            "--color=always",
+            "--cap-lints=allow",
+        ][..],
+        &["--cap-lints=allow", "--color", "never", "-Dwarnings"][..],
+    ] {
+        assert_eq!(text, key(same), "{same:?}");
+    }
+    let checked = with(&CARGO, &["--cap-lints=allow", "--check-cfg=cfg(a)"]);
+    assert_ne!(capped, checked);
+    assert_eq!(
+        checked,
+        with(
+            &CARGO,
+            &["--check-cfg=cfg(a)", "-Dwarnings", "--cap-lints=allow"]
+        )
+    );
+    assert_ne!(
+        checked,
+        with(&CARGO, &["--cap-lints=allow", "--check-cfg=cfg(b)"])
+    );
+    // Every emission class keys apart, and apart from uncapped units.
+    let mut classes = vec![
+        capped.clone(),
+        text.clone(),
+        key(&["--error-format=json", "--cap-lints=allow"]),
+        key(&[
+            "--error-format=json",
+            "--json=artifacts",
+            "--cap-lints=allow",
+        ]),
+        key(&[
+            "--error-format=json",
+            "--json=future-incompat",
+            "--cap-lints=allow",
+        ]),
+        with(&CARGO, &[]),
+        key(&[]),
+    ];
+    classes.sort();
+    classes.dedup();
+    assert_eq!(classes.len(), 7, "{classes:?}");
+    // A unit the cap does not fully model keeps every flag keyed.
+    for keyed in [
+        &["--cap-lints=allow", "--force-warn=unused"][..],
+        &["--cap-lints=allow", "--cap-lints=allow"][..],
+        &["--cap-lints=warn"][..],
+        &["--cap-lints=allow", "-W", "help"][..],
+        &["--cap-lints=allow", "--json=timings"][..],
+    ] {
+        assert_ne!(
+            with(&CARGO, keyed),
+            with(&CARGO, &[keyed, &["-Dwarnings"][..]].concat()),
+            "{keyed:?}"
+        );
+        assert_ne!(
+            with(&CARGO, keyed),
+            with(&CARGO, &[keyed, &["--json=diagnostic-short"][..]].concat()),
+            "{keyed:?}"
+        );
+    }
+}
+
+/// One closure can name a file as `src\decode\x.rs` (a module) and as
+/// `src\decode/x.rs` (`include_str!("decode/x.rs")`) on Windows. Both are
+/// one entry of the recent-hash map, so the scan of either must accept its
+/// stamp. A doubled separator is the same case on Unix.
+#[test]
+fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("decode")).unwrap();
+    let module = dir.path().join("decode").join("x.rs");
+    std::fs::write(&module, r#"include!(concat!(env!("OUT_DIR"), "/g.rs"));"#).unwrap();
+    let spelling = if cfg!(windows) {
+        "decode/x.rs"
+    } else {
+        "decode//x.rs"
+    };
+    let included = dir.path().join(spelling);
+    assert_eq!(included, module);
+    assert_ne!(included.as_os_str(), module.as_os_str());
+    let hasher = FileHasher::new();
+    hasher.hash(&included).unwrap();
+    hasher.hash(&module).unwrap();
+    for path in [&included, &module] {
+        assert_eq!(
+            hasher.env_dep_use(path, "OUT_DIR").unwrap(),
+            SourceEnvDepUse::IncludeLocator
+        );
+    }
+    // A changed file is still refused under either spelling.
+    std::fs::write(&module, "pub const CHANGED: u32 = 1;").unwrap();
+    for path in [&included, &module] {
+        assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
+    }
 }

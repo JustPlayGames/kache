@@ -6541,10 +6541,37 @@ fn compute_key_into(
     // pipe, or from two terminals, compiled each other's units again with
     // identical outputs. A hit may print a stored warning wrapped at another
     // width; nothing else differs.
+    //
+    // A unit whose lints are all capped at `allow` (Cargo's dependencies) keys
+    // only what rustc emits besides rendered text, and none of its lint levels
+    // (upstream #2088): see `RustcArgs::capped_presentation` for why neither
+    // changes its artifacts or its outcome. Its own tag keeps these entries
+    // apart from every key an older client computes. This fork keeps no
+    // second key for rendered text (upstream's `wrapper::rustc_diagnostics`,
+    // which the fork never took, as with the width above): such a unit emits
+    // no lint warning, so the rendered text a hit may replay in another
+    // presentation is a future-incompatibility report's or a warning that is
+    // not a lint (a `-C target-feature` one). Cargo 1.99 passes no
+    // `--cap-lints` to dependencies, so on the build machine no unit takes
+    // this key today.
+    let capped = args.capped_presentation();
     hasher.set_group("diagnostics");
-    fold_field(&mut hasher, b"diagnostics.v1:", b"");
-    for flag in args.cache_key_diagnostic_flags() {
-        fold_field(&mut hasher, b"diagnostic_arg:", flag.as_bytes());
+    if let Some(capped) = &capped {
+        fold_field(
+            &mut hasher,
+            b"diagnostics.capped.v1:",
+            capped.emission.as_bytes(),
+        );
+        tracing::trace!(
+            "[key:{}] diagnostics_capped:{}",
+            crate_name,
+            capped.emission
+        );
+    } else {
+        fold_field(&mut hasher, b"diagnostics.v1:", b"");
+        for flag in args.cache_key_diagnostic_flags() {
+            fold_field(&mut hasher, b"diagnostic_arg:", flag.as_bytes());
+        }
     }
 
     // Outcome-affecting lint configuration (-A/-W/-D/-F, their long forms,
@@ -6565,7 +6592,18 @@ fn compute_key_into(
     // not an outcome — and erase order, which rustc itself treats as
     // meaningful (the last level named for a lint wins). A stable argv order
     // for a given build config means keeping it costs no hits.
-    if !args.outcome_lint_flags.is_empty() {
+    if let Some(capped) = &capped {
+        // Every lint is `allow` under the single cap, so the levels named
+        // around it decide nothing; `--check-cfg` stays, as rustc rejects a
+        // malformed one.
+        hasher.set_group("outcome_lints");
+        fold_field(&mut hasher, b"outcome_lint.capped.v1:", b"allow");
+        for tok in &capped.kept_outcome_flags {
+            check_for_path_leak(tok, "outcome_lint");
+            fold_field(&mut hasher, b"outcome_lint.v1:", tok.as_bytes());
+            tracing::trace!("[key:{}] outcome_lint:{}", crate_name, tok);
+        }
+    } else if !args.outcome_lint_flags.is_empty() {
         hasher.set_group("outcome_lints");
         for tok in &args.outcome_lint_flags {
             // Fold raw: check-cfg accepts arbitrary string values, including
@@ -8292,11 +8330,18 @@ fn fold_apple_install_name<H: KeyFold>(
     index: usize,
     crate_name: &str,
 ) -> Result<()> {
-    let name = apple_install_name::read(path)?;
     let file = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-    let entry = format!("{index}/{file}={name}");
-    fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
-    tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    if let Some(name) = apple_install_name::read(path)? {
+        let entry = format!("{index}/{file}={name}");
+        fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    } else {
+        // ld64 can find a bundle before another dylib with the same name
+        // and reject the link. Key its presence so a hit cannot hide that.
+        let entry = format!("{index}/{file}");
+        fold_field(hasher, b"apple_bundle.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_bundle:{}", crate_name, entry);
+    }
     Ok(())
 }
 
@@ -12827,9 +12872,15 @@ impl<'db> FileHasher<'db> {
             Some(recent) => recent,
             None => self.hash_and_record(&path)?,
         };
-        if let Some(expected) = recent.fingerprint {
+        if let Some(mut expected) = recent.fingerprint {
             let current = FileFingerprint::from_path(&path)
                 .with_context(|| format!("revalidating {} before env-use scan", path.display()))?;
+            // The map compares paths by component, so one entry can serve two
+            // spellings of a file (`src\decode\x.rs` as a module and
+            // `src\decode/x.rs` from `include_str!` on Windows), and it keeps
+            // the spelling hashed last. Only the stamp says whether the file
+            // changed.
+            expected.path.clone_from(&current.path);
             if current != expected {
                 anyhow::bail!(
                     "source {} changed between content hashing and env-use scan",

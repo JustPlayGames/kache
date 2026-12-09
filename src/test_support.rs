@@ -141,6 +141,8 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,

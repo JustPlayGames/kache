@@ -30,13 +30,27 @@
 //! together, one turnover of the active list later (15-25 minutes on a busy
 //! evening of the same machine), so the keeper found 3-6 GB of the index
 //! gone at once several times an hour and read 18-24 GB an hour back from
-//! the disk. So each pass also reads one byte of every page that is still
-//! resident, twice, from memory: a page the builds pushed to the inactive
+//! the disk. So each pass also marks every page that is still resident
+//! used, twice, from memory: a page the builds pushed to the inactive
 //! list moves back to the active list before it is evicted, and the disk is
 //! read only for what slipped out anyway. (Faulting the pages into a fresh mapping with
 //! `MADV_POPULATE_READ` costs a third as much but did not keep them: on the
 //! same machine a 1 GiB file marked that way lost 97 % in its wave, one read
 //! a page 5 %.)
+//!
+//! Once a pass was not often enough. A page the active list lets go of
+//! keeps its referenced mark, so one read on the inactive list takes it
+//! back, but an unmapped page that reaches the inactive list's tail goes
+//! whatever its marks, and on the build machine that list held about 12 GB
+//! of a 160 GB page cache: in a wave it turns over in less than a pass. Over
+//! 25 h of a 3.9 GB index the keeper read 471 GiB back, and 322 of its
+//! passes found 1 GiB or more gone 30-60 s after the one before. So between
+//! passes the keeper touches the resident pages every [`TOUCH_INTERVAL`],
+//! reading nothing back; with `sendfile` to `/dev/null`, which marks the
+//! pages without copying them, that costs less than one pass's touches by a
+//! byte a page did. (Five 1 GiB files on the same machine, KACHE-1202HF: a
+//! touch every 30 s, by either way, lost 2-3 times what one every 10 s lost
+//! over 151 passes, 16 of them in waves.)
 //!
 //! The keeper holds each file open for the daemon's life. Closing any
 //! descriptor of a file drops every POSIX lock the process holds on it,
@@ -45,29 +59,89 @@
 //!
 //! When what one pass read back is missing again at the next (a host taking
 //! back an idle guest's memory), the keeper doubles its wait, up to
-//! [`MAX_INTERVAL`], until a pass gains ground again. And while no build has
+//! [`MAX_INTERVAL`], until what a pass read back stays again. It asks about
+//! the pages it read itself, not the index as a whole: a build machine's
+//! waves push other parts of the index out while what a pass read back
+//! stays, and judged by the whole index (missing bytes that shrank by less
+//! than half the read-back) the keeper backed off 14 times in 2.4 busy
+//! hours, waiting 35 minutes more, 25 of them with less than 85 % of the
+//! index in memory (a hit's key took 2.2x as long then as with 95 % at the
+//! same CPU load, though a wave's disk traffic slows its hashing too). Only
+//! the pages a pass found missing count: the resident gaps a merged span
+//! reads as well would count as kept whatever became of the rest. And
+//! while no build has
 //! asked the daemon anything for [`QUIET_FOR`] it reads nothing back at all:
 //! the index is read only for hits, and on a quiet machine a missing page
 //! costs a quiet disk's read, not a busy one's. On the build machine a host
 //! that took an idle guest's page cache back (all but 1 GiB of it) took each
 //! pass's read-back again before the next, 7.5 GiB an hour at the longest
 //! wait, read for no hit. The first pass after a build asks again reads.
+//!
+//! That first pass starts a catch-up: it runs as soon as the build asks
+//! (the keeper looks every [`QUIET_POLL`] while quiet), not at its next
+//! tick, and while each pass reads a whole budget the next follows as long
+//! after it as it took (at least [`CATCH_UP_INTERVAL`], at most
+//! [`CATCH_UP_WAIT_MAX`]), up to one index's
+//! worth in all (the index and its write-ahead log, dead frames included;
+//! the last pass may read up to one budget past it), then the usual pace
+//! again. A quiet spell on the build machine leaves the index
+//! nearly all out of memory (3,509 of 3,517 MiB after 162 quiet minutes on
+//! 12-04), and at a budget every [`CHECK_INTERVAL`] the first builds
+//! waited a median 93 s (up to 194 s for 6.8 GB with a large log) for it:
+//! 11 such starts in 2.5 days, the first pass 7-31 s in, and in 3 of them
+//! the hits' keys took 62-66 ms on average for their first 90 s against
+//! 6-21 ms with the index in memory. On the same machine under load (3.5
+//! and 6.8 GiB scratch files evicted, simulated hits reading random pages)
+//! a catch-up had them back in 13-23 and 34-46 s, against 112-124 and
+//! 215-222 s at the usual pace, and held a hit at most 1.0 s (up to 3.8 s
+//! at the usual pace). Passes of a budget rather than one pass of
+//! everything: one pass of 6.8 GiB took 18-77 s and held a hit up to
+//! 2.3 s, and each pass reads its budget twice while the first read is
+//! still fresh. The daemon's first pass starts one too (after a reboot the
+//! index is cold). A host that takes the pages straight back shows in the
+//! next pass's recheck: the back-off above applies and ends the catch-up.
+//! So does a pass refused for room; the catch-up then starts again with the
+//! first pass that has room, however long after the quiet spell, since the
+//! index went cold meanwhile all the same. The wait between its passes is
+//! the pass's own time, up to [`CATCH_UP_WAIT_MAX`], so that a fast disk
+//! is kept at most about half busy: with no I/O scheduler (the build
+//! machine's) the keeper's nice does not lower its reads below the
+//! builds', whose first hits read their blobs from the same disk. Not
+//! longer: on a disk busy enough that a pass takes many seconds the index
+//! is what the hits wait for. With the wait as long as each pass (3.5 GiB
+//! evicted, the same load, 15 runs each, KACHE-1204BD) the catch-up took a
+//! median 35 s and up to 93 s, against 27 s and 41 s with 1 s waits: its
+//! waits alone added 16 s at the median and 44 s at the 90th percentile,
+//! against 4 s and 4 s, more than its reads saved (19 s of passes at the
+//! median against 24 s), and the hits waited 72 s in all over the first
+//! minute against 41 s. The long waits did spare the disk: random reads of
+//! another cold file on it (6 runs each) took 13 ms on average against
+//! 24 ms (p99 207 against 273 ms), and that is what the cap gives up.
+//! Capped at 2 s the waits added 7 s at most; the capped runs' warm-up
+//! itself drew the busiest disk of the three and says little. (The
+//! 13-46 s figures further up waited 1 s after every pass;
+//! each pass's time is in its line, `pass_ms`.)
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the daemon looks.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How often the daemon marks the index's resident pages used between
+/// passes (module docs: touched every 10 s rather than every 30 s, a file
+/// lost a third to a half as much in waves).
+pub(crate) const TOUCH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// The longest the keeper waits between passes while it backs off.
 const MAX_INTERVAL: Duration = Duration::from_secs(8 * 60);
 
-/// A read-back at least this large that the next pass finds missing again
-/// makes the keeper back off.
+/// A read-back at least this large that the next pass finds mostly missing
+/// again makes the keeper back off.
 const BACKOFF_FLOOR_BYTES: u64 = 64 << 20;
 
 /// The most a pass asks the kernel to read back, over every file.
@@ -84,6 +158,28 @@ const ROOM_FLOOR_BYTES: u64 = 16 << 30;
 /// reads nothing back.
 pub(crate) const QUIET_FOR: Duration = Duration::from_secs(10 * 60);
 
+/// The shortest wait between the passes of a catch-up after a quiet
+/// spell.
+pub(crate) const CATCH_UP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a keeper waiting out a quiet spell looks for the first build
+/// (an atomic read of the daemon's request clock).
+const QUIET_POLL: Duration = Duration::from_secs(1);
+
+/// The longest wait between the passes of a catch-up, however long a
+/// pass took (module docs).
+const CATCH_UP_WAIT_MAX: Duration = Duration::from_secs(2);
+
+// `Duration::clamp` panics on bounds the wrong way round.
+const _: () = assert!(CATCH_UP_INTERVAL.as_millis() <= CATCH_UP_WAIT_MAX.as_millis());
+
+/// The wait after a catch-up's pass that took `took`: as long again, at
+/// least [`CATCH_UP_INTERVAL`] and at most [`CATCH_UP_WAIT_MAX`] (module
+/// docs).
+fn catch_up_wait(took: Duration) -> Duration {
+    took.clamp(CATCH_UP_INTERVAL, CATCH_UP_WAIT_MAX)
+}
+
 /// Missing pages closer than this are asked for in one request.
 const MERGE_GAP_BYTES: u64 = 256 << 10;
 
@@ -95,10 +191,19 @@ pub(crate) struct Pass {
     /// Of those, bytes of the spans not in the page cache, with the cached
     /// gaps under [`MERGE_GAP_BYTES`] between them that a read-back reads.
     pub(crate) missing_bytes: u64,
-    /// Bytes read back (at most [`PASS_BUDGET_BYTES`]).
+    /// Bytes read back (at most the keeper's budget, [`PASS_BUDGET_BYTES`]
+    /// but in tests).
     pub(crate) read_bytes: u64,
-    /// Bytes of the resident pages touched (one byte read of each).
+    /// Bytes of the resident pages touched (marked used).
     pub(crate) touched_bytes: u64,
+    /// Bytes of the previous pass's read-back looked at again (those of a
+    /// file since replaced are not).
+    pub(crate) rechecked_bytes: u64,
+    /// Of those, bytes still in the page cache.
+    pub(crate) kept_bytes: u64,
+    /// The pass was part of a catch-up: the first after a quiet spell (or
+    /// the daemon's first) or one of those right after it.
+    pub(crate) catching_up: bool,
 }
 
 /// Why a pass did nothing.
@@ -137,25 +242,66 @@ pub(crate) fn index_files(db_path: &Path) -> [PathBuf; 2] {
     [db_path.to_path_buf(), PathBuf::from(wal)]
 }
 
-/// How long to wait after `pass`, given the pass before it and the wait that
-/// led here. Twice as long, up to [`MAX_INTERVAL`], when the earlier pass
-/// read back at least [`BACKOFF_FLOOR_BYTES`] and the missing bytes shrank
-/// by less than half of that since; [`CHECK_INTERVAL`] otherwise.
-pub(crate) fn next_interval(
-    waited: Duration,
-    previous: Option<&Pass>,
-    pass: Option<&Pass>,
-) -> Duration {
-    let (Some(previous), Some(pass)) = (previous, pass) else {
+/// How long to wait after `pass`, given the wait that led here. Twice as
+/// long, up to [`MAX_INTERVAL`], when the pass looked again at
+/// [`BACKOFF_FLOOR_BYTES`] or more of what the pass before it read back and
+/// less than half of that is still in the page cache; [`CHECK_INTERVAL`]
+/// otherwise, and after a pass that did nothing.
+pub(crate) fn next_interval(waited: Duration, pass: Option<&Pass>) -> Duration {
+    let Some(pass) = pass else {
         return CHECK_INTERVAL;
     };
-    let gained = previous.missing_bytes.saturating_sub(pass.missing_bytes);
-    if previous.read_bytes >= BACKOFF_FLOOR_BYTES && gained.saturating_mul(2) < previous.read_bytes
+    if pass.rechecked_bytes >= BACKOFF_FLOOR_BYTES
+        && pass.kept_bytes.saturating_mul(2) < pass.rechecked_bytes
     {
         (waited * 2).min(MAX_INTERVAL)
     } else {
         CHECK_INTERVAL
     }
+}
+
+/// A span a pass read back, for the next pass to look at again: the file
+/// (by index and inode) and the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadBack {
+    index: usize,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    len: u64,
+}
+
+/// Bytes of the pages in `offset..offset + len` that `pages` (mincore's
+/// answer, one byte a page of `page` bytes) says are resident, and the
+/// bytes of the span that lie in the file (`pages` long).
+fn resident_in(pages: &[u8], page: u64, offset: u64, len: u64) -> (u64, u64) {
+    let end = offset.saturating_add(len).min(pages.len() as u64 * page);
+    if end <= offset {
+        return (0, 0);
+    }
+    let first = usize::try_from(offset / page).unwrap_or(usize::MAX);
+    let last = usize::try_from(end.div_ceil(page)).unwrap_or(usize::MAX);
+    let resident_pages = pages.get(first..last).map_or(0, |span| {
+        span.iter().filter(|&&flags| resident(flags)).count()
+    });
+    let kept = (resident_pages as u64 * page).min(end - offset);
+    (kept, end - offset)
+}
+
+/// The parts of `runs` (sorted, apart) inside `offset..offset + len`.
+/// Binary search to the first run that ends past `offset`, so a pass over
+/// many scattered runs stays linear.
+fn within(runs: &[(u64, u64)], offset: u64, len: u64) -> Vec<(u64, u64)> {
+    let end = offset.saturating_add(len);
+    let first = runs.partition_point(|&(start, run)| start.saturating_add(run) <= offset);
+    runs[first..]
+        .iter()
+        .take_while(|&&(start, _)| start < end)
+        .filter_map(|&(start, run)| {
+            let (from, to) = (start.max(offset), start.saturating_add(run).min(end));
+            (from < to).then(|| (from, to - from))
+        })
+        .collect()
 }
 
 /// An index file the keeper holds open, and the inode it is.
@@ -173,24 +319,58 @@ pub(crate) struct Keeper {
     /// docs).
     retired: Vec<File>,
     interval: Duration,
-    last: Option<Pass>,
+    /// What the last pass read back, which the next looks at again.
+    read_back: Vec<ReadBack>,
+    /// The most a pass reads back while builds keep asking.
+    budget: u64,
+    /// No pass has worked since the last quiet spell (or since the daemon
+    /// started): the next one that does starts a catch-up, after any number
+    /// of passes refused for room.
+    after_quiet: bool,
+    /// Bytes a catch-up may still read back: one index's worth from its
+    /// first pass (its last pass reads a whole budget even when less is
+    /// left), 0 when none runs.
+    catch_up_left: u64,
+    /// The keeper's last look found the machine quiet (or it has not looked
+    /// yet): the first build since then is waited for, not the next tick.
+    found_quiet: bool,
 }
 
 impl Keeper {
     pub(crate) fn new(db_path: &Path) -> Self {
+        Self::with_budget(db_path, PASS_BUDGET_BYTES)
+    }
+
+    /// A keeper whose busy passes read back at most `budget` bytes.
+    fn with_budget(db_path: &Path, budget: u64) -> Self {
         Self {
             paths: index_files(db_path),
             held: [None, None],
             retired: Vec::new(),
             interval: CHECK_INTERVAL,
-            last: None,
+            read_back: Vec::new(),
+            budget,
+            after_quiet: true,
+            catch_up_left: 0,
+            found_quiet: true,
         }
+    }
+
+    /// Whether the keeper's last look (a pass or a touch) found the machine
+    /// quiet, or it has not looked yet: the next pass starts a catch-up,
+    /// which [`wait_for_the_pass`] runs as soon as a build asks, not at the
+    /// next tick. A look refused for anything else (room, an index not made
+    /// yet) waits as usual: a refusal is no reason to look again at once.
+    pub(crate) fn waiting_for_a_build(&self) -> bool {
+        self.found_quiet
     }
 
     /// One pass, then how long to wait before the next. `quiet` is how long
     /// no build has asked the daemon anything.
     pub(crate) fn tick(&mut self, available: Option<u64>, quiet: Duration) -> Duration {
+        let started = Instant::now();
         let pass = self.keep_resident(available, quiet).ok();
+        let took = started.elapsed();
         if let Some(pass) = &pass
             && worth_a_line(pass)
         {
@@ -199,11 +379,21 @@ impl Keeper {
                 missing_mib = pass.missing_bytes >> 20,
                 read_mib = pass.read_bytes >> 20,
                 touched_mib = pass.touched_bytes >> 20,
+                rechecked_mib = pass.rechecked_bytes >> 20,
+                kept_mib = pass.kept_bytes >> 20,
+                catching_up = pass.catching_up,
+                pass_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                 "index pages read back into memory"
             );
         }
-        self.interval = next_interval(self.interval, self.last.as_ref(), pass.as_ref());
-        self.last = pass;
+        // A back-off doubles at least the usual wait, not a catch-up's.
+        self.interval = next_interval(self.interval.max(CHECK_INTERVAL), pass.as_ref());
+        if self.interval != CHECK_INTERVAL || pass.is_none() {
+            self.catch_up_left = 0;
+        }
+        if self.catch_up_left > 0 {
+            self.interval = catch_up_wait(took);
+        }
         self.interval
     }
 
@@ -245,14 +435,22 @@ impl Keeper {
         found
     }
 
-    /// One pass over the index's files, if `available` memory leaves room
-    /// for them and a build asked the daemon something less than
-    /// [`QUIET_FOR`] ago (`quiet`).
-    fn keep_resident(&mut self, available: Option<u64>, quiet: Duration) -> Result<Pass, Skipped> {
+    /// The held files that exist, with their lengths, if the keeper may work
+    /// on them: it is on, a build asked the daemon something less than
+    /// [`QUIET_FOR`] ago (`quiet`), and `available` memory leaves room for
+    /// them.
+    fn files_to_keep(
+        &mut self,
+        available: Option<u64>,
+        quiet: Duration,
+    ) -> Result<Vec<(usize, u64)>, Skipped> {
+        self.found_quiet = false;
         if !enabled(std::env::var("KACHE_KEEP_INDEX_RESIDENT").ok().as_deref()) {
             return Err(Skipped::Off);
         }
         if quiet >= QUIET_FOR {
+            self.after_quiet = true;
+            self.found_quiet = true;
             return Err(Skipped::Quiet);
         }
         let files = self.refresh();
@@ -267,9 +465,47 @@ impl Keeper {
         if available < needed {
             return Err(Skipped::NoRoom { available, needed });
         }
-        let mut pass = Pass::default();
-        let mut budget = PASS_BUDGET_BYTES;
+        Ok(files)
+    }
+
+    /// Between passes, every [`TOUCH_INTERVAL`]: mark the resident pages of
+    /// the index's files used again, reading nothing back, under the rules
+    /// of a pass. Returns the bytes touched. What the last pass read back
+    /// stays for the next pass to look at again.
+    pub(crate) fn touch(
+        &mut self,
+        available: Option<u64>,
+        quiet: Duration,
+    ) -> Result<u64, Skipped> {
+        let files = self.files_to_keep(available, quiet)?;
+        let mut touched = 0;
+        for (index, len) in files {
+            let Some(held) = &self.held[index] else {
+                continue;
+            };
+            if let Ok(found) = residency(&held.file, len) {
+                touched += found.touched;
+            }
+        }
+        Ok(touched)
+    }
+
+    /// One pass over the index's files, if `available` memory leaves room
+    /// for them and a build asked the daemon something less than
+    /// [`QUIET_FOR`] ago (`quiet`).
+    fn keep_resident(&mut self, available: Option<u64>, quiet: Duration) -> Result<Pass, Skipped> {
+        // A pass that does nothing forgets the last read-back: the next one
+        // starts afresh, as after a quiet spell.
+        let rechecks = std::mem::take(&mut self.read_back);
+        let files = self.files_to_keep(available, quiet)?;
+        let starts = std::mem::take(&mut self.after_quiet);
+        let mut pass = Pass {
+            catching_up: starts || self.catch_up_left > 0,
+            ..Pass::default()
+        };
+        let mut budget = self.budget;
         let mut reads: Vec<(&File, u64, u64)> = Vec::new();
+        let mut read_back = Vec::new();
         for (index, len) in files {
             let Some(held) = &self.held[index] else {
                 continue;
@@ -279,13 +515,45 @@ impl Keeper {
             };
             pass.file_bytes += len;
             pass.touched_bytes += found.touched;
-            let runs = spans(&found.pages, found.page);
+            for span in rechecks
+                .iter()
+                .filter(|span| (span.index, span.dev, span.ino) == (index, held.dev, held.ino))
+            {
+                let (kept, looked) = resident_in(&found.pages, found.page, span.offset, span.len);
+                pass.kept_bytes += kept;
+                pass.rechecked_bytes += looked;
+            }
+            let missing = runs_of(&found.pages, found.page);
+            let runs = merge(&missing, MERGE_GAP_BYTES);
             pass.missing_bytes += runs.iter().map(|(_, run)| run).sum::<u64>();
             for (offset, ask) in take(&mut budget, &runs) {
                 reads.push((&held.file, offset, ask));
+                // Only the pages that were missing: the resident gaps a
+                // merged span reads too would count as kept whatever
+                // happened to the rest.
+                for (offset, len) in within(&missing, offset, ask) {
+                    read_back.push(ReadBack {
+                        index,
+                        dev: held.dev,
+                        ino: held.ino,
+                        offset,
+                        len,
+                    });
+                }
             }
         }
         pass.read_bytes = read_twice(&reads);
+        drop(reads);
+        self.read_back = read_back;
+        // A catch-up (module docs) goes on while each pass reads a whole
+        // budget, up to one index's worth from its first pass.
+        if starts {
+            self.catch_up_left = pass.file_bytes;
+        }
+        if pass.read_bytes < self.budget {
+            self.catch_up_left = 0;
+        }
+        self.catch_up_left = self.catch_up_left.saturating_sub(pass.read_bytes);
         Ok(pass)
     }
 }
@@ -318,13 +586,45 @@ pub(crate) fn worth_a_line(pass: &Pass) -> bool {
     pass.read_bytes >= 64 << 20
 }
 
+/// Wait out `wait` before the keeper's next pass (`sleep` sleeps). Between
+/// passes it touches the resident pages every [`TOUCH_INTERVAL`] (none at
+/// the end, where the pass is). While its last look found the machine quiet
+/// it looks every [`QUIET_POLL`] for the first build instead, and the wait
+/// ends there: that build's pass runs at once.
+fn wait_for_the_pass(
+    keeper: &mut Keeper,
+    wait: Duration,
+    quiet: &impl Fn() -> Duration,
+    available: &impl Fn() -> Option<u64>,
+    sleep: &mut impl FnMut(Duration),
+) {
+    let mut waited = Duration::ZERO;
+    while waited < wait {
+        if keeper.waiting_for_a_build() {
+            sleep(QUIET_POLL);
+            waited += QUIET_POLL;
+            if quiet() < QUIET_FOR {
+                return;
+            }
+            continue;
+        }
+        let step = TOUCH_INTERVAL.min(wait - waited);
+        sleep(step);
+        waited += step;
+        if waited < wait {
+            let _ = keeper.touch(available(), quiet());
+        }
+    }
+}
+
 /// Nice of the keeper's thread: below the builds, which no pass should slow.
 const KEEPER_NICE: libc::c_int = 10;
 
 /// Start the keeper for the index at `db_path`: a thread of its own, at a
 /// lower priority, for the daemon's life. `quiet` says how long no build has
-/// asked the daemon anything. Only the waiting is here; each pass is
-/// [`Keeper::tick`], which the tests drive.
+/// asked the daemon anything. Only the thread is here: each wait is
+/// [`wait_for_the_pass`] and each pass [`Keeper::tick`], which the tests
+/// drive.
 #[mutants::skip]
 pub(crate) fn spawn(db_path: &Path, quiet: impl Fn() -> Duration + Send + 'static) {
     // Never dropped, even if the thread unwinds: dropping it would close the
@@ -341,13 +641,21 @@ pub(crate) fn spawn(db_path: &Path, quiet: impl Fn() -> Duration + Send + 'stati
                     libc::setpriority(libc::PRIO_PROCESS, tid, KEEPER_NICE);
                 }
             }
+            let available = || {
+                std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|text| mem_available(&text))
+            };
             let mut wait = CHECK_INTERVAL;
             loop {
-                std::thread::sleep(wait);
-                let available = std::fs::read_to_string("/proc/meminfo")
-                    .ok()
-                    .and_then(|text| mem_available(&text));
-                wait = keeper.tick(available, quiet());
+                wait_for_the_pass(
+                    &mut keeper,
+                    wait,
+                    &quiet,
+                    &available,
+                    &mut std::thread::sleep,
+                );
+                wait = keeper.tick(available(), quiet());
             }
         });
     if let Err(error) = started {
@@ -370,33 +678,16 @@ fn resident(flags: u8) -> bool {
     flags & 1 == 1
 }
 
-/// The byte offset of page `index`, if `off_t` holds it.
-fn page_offset(index: usize, page: u64) -> Option<libc::off_t> {
-    libc::off_t::try_from((index as u64).checked_mul(page)?).ok()
-}
-
-/// What a one-byte `RWF_NOWAIT` read that returned `read` (with `errno`
-/// after it) says: `Some(true)` it read the page, `Some(false)` the page
-/// left the cache since `mincore` looked, `None` stop the sweep (the file
-/// system cannot read without waiting, or the file shrank).
-fn touch_result(read: isize, errno: Option<i32>) -> Option<bool> {
-    match read {
-        1 => Some(true),
-        -1 if errno == Some(libc::EAGAIN) => Some(false),
-        _ => None,
-    }
-}
-
-/// Read one byte of each page of `file` that `pages` (one byte a page of
-/// `page` bytes, `mincore`'s answer) says is in the page cache, in two
-/// sweeps, and return how many bytes of pages the first touched. A read
-/// marks its page used, and a page on the inactive list marked twice moves
-/// back to the active list at once; the kernel marks a page only once for
-/// reads of the same page in a row, hence two sweeps rather than two reads.
-/// (One sweep a pass lost 40 % of a file in a wave where the inactive list
-/// held a page for about two passes: marked once there, it was evicted
-/// before the next.) A read, not a load through a mapping: a load past the
-/// end of a file that shrank meanwhile (a `VACUUM`) would raise `SIGBUS`.
+/// Mark each page of `file` that `pages` (one byte a page of `page` bytes,
+/// `mincore`'s answer) says is in the page cache used, in two sweeps, and
+/// return how many bytes the first touched. A read marks its page used, and
+/// a page on the inactive list marked twice moves back to the active list
+/// at once; the kernel marks a page only once for reads of the same page in
+/// a row, hence two sweeps rather than two reads. (One sweep a pass lost
+/// 40 % of a file in a wave where the inactive list held a page for about
+/// two passes: marked once there, it was evicted before the next.) A read,
+/// not a load through a mapping: a load past the end of a file that shrank
+/// meanwhile (a `VACUUM`) would raise `SIGBUS`.
 fn touch_resident(file: &File, pages: &[u8], page: u64) -> u64 {
     let Some(touched) = touch_sweep(file, pages, page) else {
         return 0;
@@ -405,31 +696,60 @@ fn touch_resident(file: &File, pages: &[u8], page: u64) -> u64 {
     touched
 }
 
-/// One sweep of [`touch_resident`]. `RWF_NOWAIT`: a page evicted since
-/// `mincore` looked is left to the read-back. Where the file system cannot
-/// read without waiting (tmpfs answers `EOPNOTSUPP`), it stops at the first
-/// refusal: nothing is marked there, and a failing call a page would only
-/// cost.
+/// One sweep of [`touch_resident`]: each run of resident pages sent to
+/// `/dev/null` with `sendfile`, which marks every page used as it passes and
+/// copies nothing to the daemon. A 4 GB index cost about 2 s of CPU a pass
+/// read a byte a page (two `preadv2` calls each), about a tenth of that
+/// sent, which is what lets the keeper touch every [`TOUCH_INTERVAL`]. A
+/// page evicted since `mincore` looked is read from the disk on the way
+/// (there is no `RWF_NOWAIT` for `sendfile`); the window is a sweep long.
+/// `None`: nothing to send to, or a refusal, which stops the sweep.
 fn touch_sweep(file: &File, pages: &[u8], page: u64) -> Option<u64> {
-    let mut byte = 0u8;
+    let sink = sink()?;
     let mut touched = 0;
-    for (index, &flags) in pages.iter().enumerate() {
-        if !resident(flags) {
-            continue;
-        }
-        let offset = page_offset(index, page)?;
-        let iov = libc::iovec {
-            iov_base: (&raw mut byte).cast(),
-            iov_len: 1,
-        };
-        // SAFETY: `iov` names the one writable byte `byte` for the call's
-        // length, and the descriptor is the caller's open file.
-        let read = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT) };
-        if touch_result(read, io::Error::last_os_error().raw_os_error())? {
-            touched += page;
-        }
+    for (offset, len) in runs_where(pages, page, true) {
+        touched += send(sink, file, offset, len)?;
     }
     Some(touched)
+}
+
+/// Where touches send their pages: `/dev/null`, kept open for the daemon's
+/// life once it opened. A failed open is tried again at the next touch
+/// rather than kept: a descriptor limit reached once would otherwise stop
+/// every touch for good, without a word.
+fn sink() -> Option<&'static File> {
+    static SINK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+    if let Some(sink) = SINK.get() {
+        return Some(sink);
+    }
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .ok()?;
+    Some(SINK.get_or_init(|| opened))
+}
+
+/// Send `len` bytes of `file` from `offset` to `sink` and return how many
+/// went: fewer at the end of a file that shrank since `mincore` looked,
+/// `None` when the kernel refuses.
+fn send(sink: &File, file: &File, offset: u64, len: u64) -> Option<u64> {
+    let mut at = libc::off_t::try_from(offset).ok()?;
+    let mut sent = 0u64;
+    while sent < len {
+        let want = usize::try_from(len - sent)
+            .unwrap_or(usize::MAX)
+            .min(1 << 30);
+        // SAFETY: both descriptors are open files the caller holds for the
+        // call, and `at` is a live off_t the kernel reads and advances.
+        let went = unsafe { libc::sendfile(sink.as_raw_fd(), file.as_raw_fd(), &mut at, want) };
+        match went {
+            0 => break,
+            went if went > 0 => sent += went as u64,
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+    Some(sent)
 }
 
 /// What [`residency`] found.
@@ -443,8 +763,8 @@ struct Residency {
 }
 
 /// Which pages of `file` (its first `len` bytes) are in the page cache,
-/// reading none from the disk, and each resident one read once from memory
-/// ([`touch_resident`]).
+/// reading none from the disk, and each resident one marked used, twice,
+/// from memory ([`touch_resident`]).
 fn residency(file: &File, len: u64) -> io::Result<Residency> {
     if len == 0 {
         return Ok(Residency {
@@ -500,13 +820,18 @@ fn residency(file: &File, len: u64) -> io::Result<Residency> {
 
 /// The (offset, length) runs of pages whose resident bit is clear.
 fn runs_of(vec: &[u8], page: u64) -> Vec<(u64, u64)> {
+    runs_where(vec, page, false)
+}
+
+/// The (offset, length) runs of pages whose resident bit is `set`.
+fn runs_where(vec: &[u8], page: u64, set: bool) -> Vec<(u64, u64)> {
     let mut runs = Vec::new();
     let mut start = None;
     for (index, &flags) in vec.iter().enumerate() {
         let index = index as u64;
-        match (resident(flags), start) {
-            (false, None) => start = Some(index),
-            (true, Some(first)) => {
+        match (resident(flags) == set, start) {
+            (true, None) => start = Some(index),
+            (false, Some(first)) => {
                 runs.push((first * page, (index - first) * page));
                 start = None;
             }
@@ -521,6 +846,7 @@ fn runs_of(vec: &[u8], page: u64) -> Vec<(u64, u64)> {
 
 /// The spans a pass reads back: the runs of missing pages, those less than
 /// [`MERGE_GAP_BYTES`] apart joined.
+#[cfg(test)]
 fn spans(pages: &[u8], page: u64) -> Vec<(u64, u64)> {
     merge(&runs_of(pages, page), MERGE_GAP_BYTES)
 }
@@ -590,6 +916,7 @@ fn read_back(file: &File, offset: u64, len: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     fn index_of(bytes: usize) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -625,20 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn page_offsets_are_index_times_page() {
-        assert_eq!(page_offset(3, 4096), Some(3 * 4096));
-        assert_eq!(page_offset(usize::MAX, 4096), None);
-    }
-
-    #[test]
-    fn only_eagain_skips_a_page() {
-        assert_eq!(touch_result(1, None), Some(true));
-        assert_eq!(touch_result(-1, Some(libc::EAGAIN)), Some(false));
-        assert_eq!(touch_result(-1, Some(libc::EOPNOTSUPP)), None);
-        assert_eq!(touch_result(0, Some(libc::EAGAIN)), None);
-    }
-
-    #[test]
     fn missing_pages_come_out_as_runs() {
         let page = 4096;
         assert_eq!(runs_of(&[1, 1, 1], page), vec![]);
@@ -647,6 +960,11 @@ mod tests {
             vec![(0, 2 * page), (3 * page, page), (6 * page, page)]
         );
         assert_eq!(runs_of(&[2, 3], page), vec![(0, page)]);
+        assert_eq!(
+            runs_where(&[0, 0, 1, 3, 0, 1], page, true),
+            vec![(2 * page, 2 * page), (5 * page, page)],
+            "and the resident ones, for touches"
+        );
     }
 
     #[test]
@@ -720,65 +1038,54 @@ mod tests {
     #[test]
     fn the_keeper_backs_off_while_its_reads_do_not_stay() {
         let gib = 1 << 30;
-        let read = |missing_bytes, read_bytes| Pass {
-            missing_bytes,
-            read_bytes,
+        let looked = |rechecked_bytes, kept_bytes| Pass {
+            rechecked_bytes,
+            kept_bytes,
             ..Pass::default()
         };
-        let lost = read(5 * gib, gib);
+        let lost = looked(gib, 0);
         assert_eq!(
-            next_interval(CHECK_INTERVAL, Some(&lost), Some(&read(5 * gib, gib))),
+            next_interval(CHECK_INTERVAL, Some(&lost)),
             2 * CHECK_INTERVAL
         );
         assert_eq!(
-            next_interval(2 * CHECK_INTERVAL, Some(&lost), Some(&read(5 * gib, gib))),
+            next_interval(2 * CHECK_INTERVAL, Some(&lost)),
             4 * CHECK_INTERVAL
         );
+        assert_eq!(next_interval(MAX_INTERVAL, Some(&lost)), MAX_INTERVAL);
         assert_eq!(
-            next_interval(MAX_INTERVAL, Some(&lost), Some(&read(5 * gib, gib))),
-            MAX_INTERVAL
-        );
-        assert_eq!(
-            next_interval(4 * CHECK_INTERVAL, Some(&lost), Some(&read(4 * gib, gib))),
+            next_interval(4 * CHECK_INTERVAL, Some(&looked(gib, gib))),
             CHECK_INTERVAL,
-            "a pass that gains ground resets the wait"
+            "a read-back that stayed resets the wait"
         );
         assert_eq!(
-            next_interval(
-                CHECK_INTERVAL,
-                Some(&lost),
-                Some(&read(5 * gib - gib / 2, 0))
-            ),
+            next_interval(CHECK_INTERVAL, Some(&looked(gib, gib / 2))),
             CHECK_INTERVAL,
-            "half of the read-back kept is ground gained"
+            "half of the read-back kept is enough"
         );
         assert_eq!(
-            next_interval(
-                CHECK_INTERVAL,
-                Some(&lost),
-                Some(&read(5 * gib - gib / 2 + 1, 0))
-            ),
+            next_interval(CHECK_INTERVAL, Some(&looked(gib, gib / 2 - 1))),
             2 * CHECK_INTERVAL
         );
-        let small = read(5 * gib, BACKOFF_FLOOR_BYTES);
         assert_eq!(
-            next_interval(CHECK_INTERVAL, Some(&small), Some(&small)),
+            next_interval(CHECK_INTERVAL, Some(&looked(BACKOFF_FLOOR_BYTES, 0))),
             2 * CHECK_INTERVAL
         );
-        let smaller = read(5 * gib, BACKOFF_FLOOR_BYTES - 1);
         assert_eq!(
-            next_interval(CHECK_INTERVAL, Some(&smaller), Some(&smaller)),
+            next_interval(CHECK_INTERVAL, Some(&looked(BACKOFF_FLOOR_BYTES - 1, 0))),
             CHECK_INTERVAL,
             "a small read-back never backs off"
         );
+        assert_eq!(next_interval(MAX_INTERVAL, None), CHECK_INTERVAL);
+        let page = 4096;
+        let pages = [1u8, 0, 1, 1];
+        assert_eq!(resident_in(&pages, page, 0, 4 * page), (3 * page, 4 * page));
         assert_eq!(
-            next_interval(MAX_INTERVAL, None, Some(&lost)),
-            CHECK_INTERVAL
+            resident_in(&pages, page, 2 * page, 8 * page),
+            (2 * page, 2 * page),
+            "a span past the end is looked at up to the end"
         );
-        assert_eq!(
-            next_interval(MAX_INTERVAL, Some(&lost), None),
-            CHECK_INTERVAL
-        );
+        assert_eq!(resident_in(&pages, page, 5 * page, page), (0, 0));
     }
 
     #[test]
@@ -915,32 +1222,70 @@ mod tests {
         assert!(pass.read_bytes <= pass.missing_bytes);
         assert!(pass.missing_bytes <= pass.file_bytes);
         let resident = pass.file_bytes - pass.missing_bytes;
-        if reads_without_waiting(&path) {
-            assert_eq!(
-                pass.touched_bytes, resident,
-                "every resident page is touched"
-            );
-        } else {
-            assert_eq!(
-                pass.touched_bytes, 0,
-                "a file system that refuses touches nothing"
-            );
-        }
+        assert_eq!(
+            pass.touched_bytes, resident,
+            "every resident page is touched"
+        );
     }
 
-    /// Whether `path`'s file system reads a cached page with `RWF_NOWAIT`
-    /// (tmpfs, where a test's temporary directory may be, does not).
-    fn reads_without_waiting(path: &Path) -> bool {
-        let file = File::open(path).expect("the file opens");
-        let mut byte = 0u8;
-        let iov = libc::iovec {
-            iov_base: (&raw mut byte).cast(),
-            iov_len: 1,
-        };
-        // SAFETY: `iov` names the one writable byte `byte` for the call's
-        // length, and the descriptor is `file`'s, open for the call.
-        let read = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
-        read == 1 || (read < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN))
+    #[test]
+    fn a_touch_marks_what_is_resident_and_reads_nothing_back() {
+        let (_dir, path) = index_of(1 << 20);
+        let file = File::open(&path).expect("the index opens");
+        file.sync_all().expect("its pages are clean");
+        let mut keeper = Keeper::new(&path);
+        evict(&file, 0, 0);
+        keeper
+            .keep_resident(Some(64 << 30), Duration::ZERO)
+            .expect("room enough");
+        let rechecks = keeper.read_back.clone();
+        assert!(!rechecks.is_empty(), "the pass read the index back");
+        // All of it out, then its second half read back in without
+        // read-ahead (a part of a large folio cannot be dropped alone).
+        evict(&file, 0, 0);
+        // SAFETY: an advisory call on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        assert_eq!(rc, 0, "read-ahead can be turned off");
+        read_back(&file, 1 << 19, 1 << 19);
+        let missing = missing_runs(&file, 1 << 20).expect("mincore answers");
+        let gone: u64 = missing.iter().map(|(_, len)| len).sum();
+        assert!(
+            gone > 0 && gone < 1 << 20,
+            "a part of the index is resident"
+        );
+        assert_eq!(
+            keeper.touch(Some(64 << 30), QUIET_FOR),
+            Err(Skipped::Quiet),
+            "no touch on a quiet machine"
+        );
+        assert_eq!(
+            keeper.touch(Some(64 << 30), Duration::ZERO),
+            Ok((1 << 20) - gone),
+            "every resident byte, and only those"
+        );
+        assert_eq!(
+            missing_runs(&file, 1 << 20).expect("mincore answers"),
+            missing,
+            "a touch reads nothing back"
+        );
+        assert_eq!(
+            keeper.read_back, rechecks,
+            "the next pass still looks at the last read-back"
+        );
+    }
+
+    #[test]
+    fn a_send_stops_at_the_end_of_a_shrunk_file_and_on_a_refusal() {
+        let (_dir, path) = index_of(10_000);
+        let file = File::open(&path).expect("the index opens");
+        let sink = sink().expect("/dev/null opens");
+        assert_eq!(
+            send(sink, &file, 4096, 3 * 4096),
+            Some(10_000 - 4096),
+            "what is left of the file, no more"
+        );
+        let read_only = File::open("/dev/null").expect("/dev/null opens");
+        assert_eq!(send(&read_only, &file, 0, 4096), None, "a refusal stops");
     }
 
     #[test]
@@ -977,6 +1322,328 @@ mod tests {
             vec![],
             "back in memory"
         );
+    }
+
+    #[test]
+    fn a_quiet_spell_ends_in_a_catch_up_of_one_index() {
+        // A budget of 2 MiB (this machine's file system drops 2 MiB folios
+        // at a time) over an 8 MiB index, all of it evicted.
+        let budget = 2u64 << 20;
+        let len = 4 * budget;
+        let (_dir, path) = index_of(usize::try_from(len).expect("a small index"));
+        let file = File::open(&path).expect("the index opens");
+        file.sync_all().expect("its pages are clean");
+        let room = Some(64 << 30);
+        let asked = QUIET_FOR - Duration::from_secs(1);
+        let missing = |file: &File| -> u64 {
+            missing_runs(file, len)
+                .expect("mincore answers")
+                .iter()
+                .map(|(_, run)| run)
+                .sum()
+        };
+        let mut keeper = Keeper::with_budget(&path, budget);
+        evict(&file, 0, len);
+        assert_eq!(missing(&file), len, "{EVICTION_WORKS}");
+        assert!(keeper.waiting_for_a_build(), "the daemon's first pass starts one");
+        // A wave takes it all back before every pass: the catch-up still
+        // stops at one index's worth (4 budgets).
+        for _ in 0..3 {
+            evict(&file, 0, len);
+            let wait = keeper.tick(room, asked);
+            assert!(is_catch_up(wait), "a whole budget read: {wait:?}");
+        }
+        evict(&file, 0, len);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "one index's worth read: the usual pace again"
+        );
+        evict(&file, 0, len);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "a busy pass keeps its pace"
+        );
+        assert!(missing(&file) > 0, "and its budget");
+        assert_eq!(keeper.tick(room, QUIET_FOR), CHECK_INTERVAL, "a quiet pass");
+        assert!(keeper.waiting_for_a_build(), "quiet: the next build is watched for");
+        evict(&file, 0, len);
+        let wait = keeper.tick(room, asked);
+        assert!(is_catch_up(wait), "the first build after the quiet spell: {wait:?}");
+        assert!(!keeper.waiting_for_a_build());
+        // Left alone, it catches up in at most the rest of the index's
+        // budgets (fewer when the kernel's read-ahead brings more back).
+        let mut passes = 1;
+        while is_catch_up(keeper.tick(room, asked)) {
+            passes += 1;
+            assert!(passes < 4, "no more than one index's worth");
+        }
+        assert_eq!(missing(&file), 0, "all of it back");
+    }
+
+    /// The keeper's thread on a clock of the test's own: builds ask the
+    /// daemon at the times in `asks`, and every look at memory is counted:
+    /// besides the passes', one for each touch tried (a touch refused as
+    /// quiet looks too).
+    struct Clock {
+        now: Cell<Duration>,
+        asks: RefCell<Vec<Duration>>,
+        memory: Cell<Option<u64>>,
+        looks: Cell<u32>,
+    }
+
+    impl Clock {
+        /// An hour after the last build asked anything.
+        fn new() -> Self {
+            Self {
+                now: Cell::new(Duration::from_secs(3600)),
+                asks: RefCell::new(vec![Duration::ZERO]),
+                memory: Cell::new(Some(64 << 30)),
+                looks: Cell::new(0),
+            }
+        }
+
+        fn quiet(&self) -> Duration {
+            let now = self.now.get();
+            let last = self
+                .asks
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|&ask| ask <= now)
+                .max();
+            now - last.expect("an ask long ago")
+        }
+
+        /// A build asks `after` from now.
+        fn ask_in(&self, after: Duration) {
+            self.asks.borrow_mut().push(self.now.get() + after);
+        }
+
+        fn pass(&self, keeper: &mut Keeper) -> Duration {
+            keeper.tick(self.memory.get(), self.quiet())
+        }
+
+        /// How long the keeper waits out `wait` before its next pass, and
+        /// how many touches it made meanwhile.
+        fn wait(&self, keeper: &mut Keeper, wait: Duration) -> (Duration, u32) {
+            let (start, looks) = (self.now.get(), self.looks.get());
+            wait_for_the_pass(
+                keeper,
+                wait,
+                &|| self.quiet(),
+                &|| {
+                    self.looks.set(self.looks.get() + 1);
+                    self.memory.get()
+                },
+                &mut |step| self.now.set(self.now.get() + step),
+            );
+            (self.now.get() - start, self.looks.get() - looks)
+        }
+    }
+
+    #[test]
+    fn the_first_build_after_a_quiet_spell_ends_the_wait_for_its_pass() {
+        let (_dir, path) = index_of(1 << 20);
+        let clock = Clock::new();
+        let mut keeper = Keeper::new(&path);
+        let secs = Duration::from_secs_f64;
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (CHECK_INTERVAL, 0),
+            "a quiet daemon looks for builds and touches nothing"
+        );
+        assert_eq!(clock.pass(&mut keeper), CHECK_INTERVAL, "a quiet pass");
+        clock.ask_in(secs(7.5));
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (QUIET_POLL * 8, 0),
+            "the first build's pass at the next look"
+        );
+        assert_eq!(
+            clock.pass(&mut keeper),
+            CHECK_INTERVAL,
+            "the whole index read"
+        );
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (CHECK_INTERVAL, 2),
+            "while builds ask: the usual wait and its touches"
+        );
+        clock.now.set(clock.now.get() + QUIET_FOR);
+        assert_eq!(clock.pass(&mut keeper), CHECK_INTERVAL, "a quiet spell");
+        clock.ask_in(secs(0.5));
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (QUIET_POLL, 0),
+            "a build right after the quiet pass: its pass at the first look"
+        );
+        clock.memory.set(Some(1 << 30));
+        assert_eq!(clock.pass(&mut keeper), CHECK_INTERVAL, "no room");
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (CHECK_INTERVAL, 2),
+            "a pass refused for room keeps the usual pace"
+        );
+        clock.memory.set(Some(64 << 30));
+        clock.ask_in(Duration::ZERO);
+        assert_eq!(clock.pass(&mut keeper), CHECK_INTERVAL, "room again");
+        clock.now.set(clock.now.get() + QUIET_FOR - secs(5.0));
+        clock.ask_in(secs(12.5));
+        assert_eq!(
+            clock.wait(&mut keeper, CHECK_INTERVAL),
+            (QUIET_POLL * 13, 1),
+            "a touch that finds the spell begun looks for the next build"
+        );
+    }
+
+    /// Whether `wait` is a catch-up's: its pass's own time within the
+    /// catch-up's bounds, since a pass that reads slowly on a loaded
+    /// machine waits longer than the shortest wait (1.75 s at a load of
+    /// 275 on the build machine).
+    fn is_catch_up(wait: Duration) -> bool {
+        (CATCH_UP_INTERVAL..=CATCH_UP_WAIT_MAX).contains(&wait)
+    }
+
+    /// Why a test that evicts pages fails when none went.
+    const EVICTION_WORKS: &str =
+        "pages can be evicted here (not on a TMPDIR in tmpfs, which keeps them)";
+
+    #[test]
+    fn a_catch_up_ends_at_a_pass_refused_for_room_or_a_back_off() {
+        // A budget at the back-off floor over four of them, all evicted.
+        let budget = BACKOFF_FLOOR_BYTES;
+        let len = 4 * budget;
+        let (_dir, path) = index_of(usize::try_from(len).expect("a small index"));
+        let file = File::open(&path).expect("the index opens");
+        file.sync_all().expect("its pages are clean");
+        let (room, no_room) = (Some(64 << 30), Some(1 << 30));
+        let asked = QUIET_FOR - Duration::from_secs(1);
+        let mut keeper = Keeper::with_budget(&path, budget);
+        evict(&file, 0, len);
+        let missing = missing_runs(&file, len).expect("mincore answers");
+        assert_eq!(
+            missing.iter().map(|(_, run)| run).sum::<u64>(),
+            len,
+            "{EVICTION_WORKS}"
+        );
+        let wait = keeper.tick(room, asked);
+        assert!(is_catch_up(wait), "a catch-up: {wait:?}");
+        assert_eq!(
+            keeper.tick(no_room, asked),
+            CHECK_INTERVAL,
+            "no room ends it"
+        );
+        evict(&file, 0, len);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "room again: a whole budget read at the usual pace"
+        );
+        assert_eq!(
+            keeper.tick(room, QUIET_FOR),
+            CHECK_INTERVAL,
+            "a quiet spell"
+        );
+        evict(&file, 0, len);
+        let wait = keeper.tick(room, asked);
+        assert!(is_catch_up(wait), "the next catch-up: {wait:?}");
+        evict(&file, 0, len);
+        assert_eq!(
+            keeper.tick(room, asked),
+            2 * CHECK_INTERVAL,
+            "its read-back gone at once: the usual pace's back-off ends it"
+        );
+    }
+
+    #[test]
+    fn a_catch_up_waits_as_long_as_its_pass_took_within_its_bounds() {
+        assert_eq!(catch_up_wait(Duration::from_millis(200)), CATCH_UP_INTERVAL);
+        assert_eq!(
+            catch_up_wait(Duration::from_millis(1_500)),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(catch_up_wait(Duration::from_secs(7)), Duration::from_secs(2));
+    }
+
+    /// Drop `len` bytes of `file`'s clean pages from `offset` out of the
+    /// page cache.
+    fn evict(file: &File, offset: u64, len: u64) {
+        let offset = libc::off_t::try_from(offset).expect("a small offset");
+        let len = libc::off_t::try_from(len).expect("a small length");
+        // SAFETY: an advisory call on an open descriptor.
+        let rc = unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED)
+        };
+        assert_eq!(rc, 0, "clean pages can be dropped");
+    }
+
+    #[test]
+    fn a_wave_elsewhere_in_the_index_is_no_reason_to_back_off() {
+        let mib = 1u64 << 20;
+        let len = 3 * BACKOFF_FLOOR_BYTES;
+        let (_dir, path) = index_of(usize::try_from(len).expect("a small index"));
+        let file = File::open(&path).expect("the index opens");
+        file.sync_all().expect("its pages are clean");
+        let room = Some(64 << 30);
+        let asked = QUIET_FOR - Duration::from_secs(1);
+        let mut keeper = Keeper::new(&path);
+        evict(&file, 0, BACKOFF_FLOOR_BYTES + mib);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "a first pass never backs off"
+        );
+        assert!(
+            missing_runs(&file, len)
+                .expect("mincore answers")
+                .is_empty(),
+            "the first pass read the start back"
+        );
+        // The builds push more of the index out than the pass read back, but
+        // elsewhere: what it read stayed.
+        let elsewhere = (
+            BACKOFF_FLOOR_BYTES + 2 * mib,
+            2 * BACKOFF_FLOOR_BYTES - 2 * mib,
+        );
+        evict(&file, elsewhere.0, elsewhere.1);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "the read-back stayed: the keeper keeps its pace"
+        );
+        // Now what that pass read back goes again before the next one.
+        evict(&file, elsewhere.0, elsewhere.1);
+        assert_eq!(
+            keeper.tick(room, asked),
+            2 * CHECK_INTERVAL,
+            "what it read back is gone again: it backs off"
+        );
+        // A pass that does nothing forgets the read-back: the next one
+        // starts afresh.
+        assert_eq!(keeper.tick(room, QUIET_FOR), CHECK_INTERVAL, "a quiet pass");
+        evict(&file, elsewhere.0, elsewhere.1);
+        assert_eq!(
+            keeper.tick(room, asked),
+            CHECK_INTERVAL,
+            "nothing read back since the quiet pass to judge"
+        );
+    }
+
+    #[test]
+    fn only_the_pages_that_were_missing_count_as_kept() {
+        // A merged span reads resident gaps too; only its missing runs are
+        // looked at again. (Not shown on a file: this machine's file system
+        // caches 2 MiB folios, so pages cannot be dropped one by one.)
+        let missing = [(0, 10), (20, 10), (40, 10)];
+        assert_eq!(within(&missing, 0, 50), vec![(0, 10), (20, 10), (40, 10)]);
+        assert_eq!(
+            within(&missing, 5, 20),
+            vec![(5, 5), (20, 5)],
+            "a budget's cut"
+        );
+        assert_eq!(within(&missing, 10, 10), vec![], "a resident gap alone");
     }
 
     #[test]

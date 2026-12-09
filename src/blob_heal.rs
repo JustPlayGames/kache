@@ -32,6 +32,11 @@ pub(crate) enum SkipReason {
     BackingOff,
     /// More than [`SHUTDOWN_MAX_ENTRIES`] entries to read at shutdown.
     TooManyEntries,
+    /// A stopping daemon's store holds more than [`SHUTDOWN_MAX_ENTRIES`]
+    /// entries, so it was not probed: no shutdown repair could follow. Not
+    /// news on a large store, unlike [`SkipReason::TooManyEntries`] after a
+    /// probe found drift.
+    LargeAtShutdown,
     /// A GC holds `gc.lock`; the two must not overlap.
     GcRunning,
 }
@@ -43,6 +48,7 @@ impl SkipReason {
             SkipReason::UnknownLoad => "build load is unknown",
             SkipReason::BackingOff => "the last attempt failed; waiting before the next",
             SkipReason::TooManyEntries => "too many entries to read during shutdown",
+            SkipReason::LargeAtShutdown => "store too large to repair during shutdown; not probed",
             SkipReason::GcRunning => "a GC holds gc.lock",
         }
     }
@@ -227,6 +233,17 @@ impl Outcome {
 }
 
 fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Outcome> {
+    attempt_capped(config, trigger, now, SHUTDOWN_MAX_ENTRIES)
+}
+
+/// [`attempt`] with the shutdown entry cap given (the tests' stores are
+/// small).
+fn attempt_capped(
+    config: &Config,
+    trigger: Trigger<'_>,
+    now: u64,
+    shutdown_max_entries: u64,
+) -> anyhow::Result<Outcome> {
     let started = Instant::now();
     let cache_dir = &config.cache_dir;
     // Only a quiet machine repairs, so ask that first: the probe joins both
@@ -246,6 +263,14 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
     // Own connection, like GC: the rebuild must not sit on the daemon's Store
     // mutex.
     let store = Store::open(config)?;
+    // A stopping daemon repairs a store of at most `shutdown_max_entries`
+    // entries, so on a larger one the probe could only end in that skip:
+    // tell it first, from a count that stops past the cap. The probe was the
+    // whole of the shutdown pass that held the build machine's daemon 8.5 s
+    // of a 13 s stop (2026-12-03).
+    if matches!(trigger, Trigger::Shutdown) && store.entries_exceed(shutdown_max_entries)? {
+        return Ok(Outcome::Skipped(SkipReason::LargeAtShutdown));
+    }
     let probe = store.blob_refcount_drift()?;
     if probe.is_clean() {
         clear_state(cache_dir);
@@ -493,12 +518,13 @@ mod tests {
             SkipReason::UnknownLoad,
             SkipReason::BackingOff,
             SkipReason::TooManyEntries,
+            SkipReason::LargeAtShutdown,
             SkipReason::GcRunning,
         ]
         .map(SkipReason::label)
         .into_iter()
         .collect();
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
         assert!(labels.iter().all(|label| !label.is_empty()));
     }
 
@@ -812,6 +838,34 @@ mod tests {
         assert_eq!(busy.unwrap(), Outcome::Skipped(SkipReason::Busy));
         assert_eq!(held.unwrap(), Outcome::Skipped(SkipReason::Busy));
         assert_untouched(&drifted);
+    }
+
+    /// A store over the shutdown cap is skipped at shutdown before the
+    /// probe, drifted or not; a periodic check still probes it.
+    #[test]
+    #[cfg(unix)]
+    fn shutdown_skips_the_probe_of_a_store_over_its_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let drifted = drifted_store(dir.path());
+        let entries = Store::open(&drifted.config).unwrap().entry_count().unwrap() as u64;
+        assert!(entries >= 2, "{entries}");
+        assert_eq!(
+            attempt_capped(&drifted.config, Trigger::Shutdown, NOW, entries - 1).unwrap(),
+            Outcome::Skipped(SkipReason::LargeAtShutdown)
+        );
+        assert!(!Outcome::Skipped(SkipReason::LargeAtShutdown).is_noteworthy());
+        assert_untouched(&drifted);
+        let at_cap = attempt_capped(&drifted.config, Trigger::Shutdown, NOW, entries).unwrap();
+        assert!(matches!(at_cap, Outcome::Healed { .. }), "{at_cap:?}");
+
+        let clean = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(clean.path().to_path_buf());
+        drop(Store::open(&config).unwrap());
+        assert_eq!(
+            attempt_capped(&config, Trigger::Shutdown, NOW, 0).unwrap(),
+            Outcome::NotNeeded,
+            "an empty store is not over a cap of 0"
+        );
     }
 
     #[test]

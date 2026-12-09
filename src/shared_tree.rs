@@ -31,13 +31,22 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// How long Git may take over one unit before the unit keeps its lane.
+/// How long Git may take over one unit before the unit keeps its lane. A
+/// Git still running then is stopped ([`stop`]), which can take up to
+/// [`GIT_GRACE`] more.
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_POLL: Duration = Duration::from_millis(1);
 /// How long a Git past its deadline has to remove its lock files after
-/// SIGTERM before it is killed.
+/// SIGTERM before it is killed. Real Git usually removes `index.lock` within
+/// 2 ms of SIGTERM, but at load 100-230 it took over a second about once in
+/// a hundred stops (the longest seen 2.6 s). A 200 ms grace left the lock
+/// behind about once in a hundred stops, and a 2 s grace once in about 800.
+/// A Git that heeds SIGTERM ends the wait as soon as it exits, so only one
+/// that ignores it, or is suspended, waits the whole grace: one question
+/// then takes up to about 7 s ([`GIT_TIMEOUT`] and this), and an invocation
+/// that asks twice up to about 14 s.
 #[cfg(unix)]
-const GIT_GRACE: Duration = Duration::from_millis(200);
+const GIT_GRACE: Duration = Duration::from_secs(5);
 /// Sources outside its package one unit may have Git compare. A unit that
 /// reads more keeps its lane.
 const MAX_OUTSIDE_SOURCES: usize = 64;
@@ -314,12 +323,14 @@ mod tests {
         let started = dir.path().join("started");
         let lock = dir.path().join("index.lock");
         // A Git that takes its lock, removes it on SIGTERM as Git's own
-        // handler does, and never finishes.
+        // handler does, and never finishes. It takes 2.5 s to remove its
+        // lock, so a grace of 2 s or less fails here every time, not only in
+        // a load storm.
         let script = bin.join("git");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ntouch '{lock}'\ntrap 'rm -f \"{lock}\"; exit 143' TERM\ntouch '{started}'\nwhile :; do sleep 0.02; done\n",
+                "#!/bin/sh\ntouch '{lock}'\ntrap 'sleep 2.5; rm -f \"{lock}\"; exit 143' TERM\ntouch '{started}'\nwhile :; do sleep 0.02; done\n",
                 lock = lock.display(),
                 started = started.display(),
             ),

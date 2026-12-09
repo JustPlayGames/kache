@@ -104,7 +104,8 @@ enum Next {
 /// (Windows); its answer counts as the first one would have, so a compile
 /// the new daemon declined or lost after Commit reaches the engine as such:
 /// a lost one is compiled again locally after its half-written outputs are
-/// removed, never handed to a daemon once more.
+/// removed, never handed to a daemon once more, and one it handed back is
+/// compiled locally without asking a daemon again.
 fn next_step(
     attempt: kache_ipc::execution::Attempt,
     bootstrap: impl FnOnce() -> Result<kache_ipc::execution::Attempt>,
@@ -118,6 +119,7 @@ fn next_step(
         Attempt::Completed(exit) => Next::Exit(exit),
         Attempt::Declined => Next::Engine(Forward::Declined),
         Attempt::Lost => Next::Engine(Forward::DaemonLost),
+        Attempt::HandedBack => Next::Engine(Forward::HandedBack),
         Attempt::Unavailable | Attempt::LocalOnly => Next::Engine(Forward::Plain),
     })
 }
@@ -130,6 +132,9 @@ enum Forward {
     Declined,
     /// The daemon went away after Commit: compile once more, locally.
     DaemonLost,
+    /// The daemon took the compile and gave it back before anything was
+    /// shown (upstream #2121): compile locally, asking no daemon again.
+    HandedBack,
 }
 
 fn native_launcher_role(args: &mut [OsString], binary_name: &str) {
@@ -156,6 +161,9 @@ fn forward_engine(
         }
         Forward::DaemonLost => {
             command.env(crate::FRONTEND_DAEMON_LOST_ENV, "1");
+        }
+        Forward::HandedBack => {
+            command.env(kache_ipc::execution::HANDED_BACK_ENV, "1");
         }
     }
     #[cfg(unix)]
@@ -373,6 +381,7 @@ mod tests {
         for (bootstrapped, next) in [
             (Attempt::Completed(3), Next::Exit(3)),
             (Attempt::Lost, Next::Engine(Forward::DaemonLost)),
+            (Attempt::HandedBack, Next::Engine(Forward::HandedBack)),
             (Attempt::Declined, Next::Engine(Forward::Declined)),
             (Attempt::Unavailable, Next::Engine(Forward::Plain)),
         ] {
@@ -387,6 +396,7 @@ mod tests {
         for (first, next) in [
             (Attempt::Completed(0), Next::Exit(0)),
             (Attempt::Lost, Next::Engine(Forward::DaemonLost)),
+            (Attempt::HandedBack, Next::Engine(Forward::HandedBack)),
             (Attempt::Declined, Next::Engine(Forward::Declined)),
             (Attempt::LocalOnly, Next::Engine(Forward::Plain)),
         ] {

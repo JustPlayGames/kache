@@ -51,6 +51,28 @@ pub(super) const FOREGROUND_HEAD_START: Duration = Duration::from_secs(10);
 /// How long a ticket counts after its owner last looked. A waiter looks at
 /// least every [`super::permit_wait::SATURATED_SLICE`].
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(2);
+
+// A window a test sets for its own thread's planning, so a waiter it
+// expects in turn cannot age out while the machine stalls that waiter.
+#[cfg(test)]
+thread_local! {
+    static FORCED_STALE_AFTER: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn force_stale_after(window: Option<Duration>) {
+    FORCED_STALE_AFTER.with(|forced| forced.set(window));
+}
+
+/// [`STALE_AFTER`], or the window this thread's test set.
+fn stale_after() -> Duration {
+    #[cfg(test)]
+    if let Some(window) = FORCED_STALE_AFTER.with(std::cell::Cell::get) {
+        return window;
+    }
+    STALE_AFTER
+}
 /// The longest a waiter waits for `queue.lock` before taking slots out of
 /// order. Planning takes microseconds; only a holder the OS stopped running
 /// keeps the lock longer.
@@ -242,7 +264,7 @@ impl State {
     }
 
     fn fresh(self, now: SystemTime) -> bool {
-        millis(now).saturating_sub(self.seen) < STALE_AFTER.as_millis() as u64
+        millis(now).saturating_sub(self.seen) < stale_after().as_millis() as u64
     }
 }
 

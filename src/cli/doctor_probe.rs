@@ -209,6 +209,57 @@ fn run(command: &mut Command, log: &Path, timeout: Duration) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+
+    /// Bounds waits for what happens by itself; only a broken `run` reaches
+    /// it. The stalled descendant sleeps twice as long, so a `run` that
+    /// waited for it, or left it running, cannot pass by its own exit.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
+
+    /// `run` on a thread of its own, so that a `run` that never returns
+    /// fails the test instead of hanging it: `None` at the guard.
+    fn run_within_guard(
+        mut command: Command,
+        log: &Path,
+        timeout: Duration,
+    ) -> Option<Result<()>> {
+        let log = log.to_owned();
+        let (sent, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(run(&mut command, &log, timeout));
+        });
+        answer.recv_timeout(HANG_GUARD).ok()
+    }
+
+    /// Reads the descendant's pipe until no process holds it open (its
+    /// end of file) and returns what it read, or an error with what it
+    /// read when a holder is still alive at the guard.
+    fn read_until_released(pipe: &mut fs::File) -> std::result::Result<String, String> {
+        let deadline = Instant::now() + HANG_GUARD;
+        let mut read = Vec::new();
+        let mut buffer = [0; 256];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return Ok(String::from_utf8_lossy(&read).into_owned()),
+                Ok(count) => read.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(String::from_utf8_lossy(&read).into_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("reading the descendant's pipe: {error}"),
+            }
+        }
+    }
+
+    /// Stops the descendants a failing check leaves behind.
+    fn kill_reported(pids: &str) {
+        for pid in pids.split_whitespace() {
+            let _ = Command::new("kill").args(["-KILL", pid]).status();
+        }
+    }
 
     #[test]
     fn failed_and_stalled_compilers_return_details_and_finish() {
@@ -216,26 +267,63 @@ mod tests {
         let log = dir.path().join("compiler.log");
         let mut failed = Command::new("/bin/sh");
         failed.args(["-c", "echo probe-failure >&2; exit 7"]);
-        let error = run(&mut failed, &log, Duration::from_secs(2)).unwrap_err();
+        // It exits by itself; the timeout only bounds a broken run.
+        let error = run_within_guard(failed, &log, HANG_GUARD)
+            .expect("a compiler that exits must not hold run up")
+            .unwrap_err();
         assert!(error.to_string().contains("probe-failure"));
         assert!(error.to_string().contains('7'));
-        let mut stalled = Command::new("/bin/sh");
-        let survivor = dir.path().join("surviving-descendant");
-        stalled
-            .args([
-                "-c",
-                "(sleep 0.2; printf survived > \"$1\") & wait",
-                "doctor-probe",
-            ])
-            .arg(&survivor);
-        let start = Instant::now();
-        let error = run(&mut stalled, &log, Duration::from_millis(30)).unwrap_err();
-        assert!(error.to_string().contains("did not finish"));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(300));
+
+        // The descendant writes its pid into a pipe it keeps open and then
+        // sleeps past the guard: it never finishes by itself, so the check
+        // does not depend on when the deadline's kill lands. The pipe's end
+        // of file says every process holding it has exited.
+        let fifo = dir.path().join("descendant");
         assert!(
-            !survivor.exists(),
-            "the timeout must terminate compiler descendants too"
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
         );
+        let mut pipe = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let script = format!(
+            "sh -c 'exec 3>\"$1\"; echo $$ >&3; exec sleep {} 3>&3' descendant \"$1\" & wait",
+            2 * HANG_GUARD.as_secs()
+        );
+        let started = Instant::now();
+        let mut timeout = Duration::from_millis(30);
+        loop {
+            let mut stalled = Command::new("/bin/sh");
+            stalled.args(["-c", &script, "doctor-probe"]).arg(&fifo);
+            let Some(result) = run_within_guard(stalled, &log, timeout) else {
+                let mut held = String::new();
+                let _ = pipe.read_to_string(&mut held);
+                kill_reported(&held);
+                panic!("run must return once its deadline has passed");
+            };
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("did not finish"));
+            let reported = read_until_released(&mut pipe).unwrap_or_else(|held| {
+                kill_reported(&held);
+                panic!(
+                    "the timeout must terminate compiler descendants too (still running: {held:?})"
+                )
+            });
+            if !reported.trim().is_empty() {
+                break;
+            }
+            // The deadline came before the descendant started, so nothing
+            // was checked: give it longer.
+            assert!(
+                started.elapsed() < HANG_GUARD,
+                "the descendant never started before the deadline"
+            );
+            timeout *= 2;
+        }
     }
 }

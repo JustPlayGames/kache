@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, IndexMode};
 
@@ -171,10 +171,14 @@ fn verify_durability_file(
 }
 
 /// What durability promotion keeps of a verified blob of a large entry, whose
-/// handles it cannot all keep open: the inode (or file id), the size and the
-/// change times. A blob replaced after verification is another inode, or, when
-/// a freed inode number is reused, one created after it (a later change time);
-/// one rewritten in place has a later modification time.
+/// handles it cannot all keep open: the inode (or file id), the size, the
+/// modification time and, on Unix, the change time, taken before the blob's
+/// bytes are read. Under the writer lock a blob whose fingerprint moved is
+/// verified again; one that still matches is taken as the file verified. A
+/// blob replaced since is another inode or, when a freed inode number is
+/// reused, one changed later; one rewritten in place has a later modification
+/// time. Both only to the timestamp resolution: a write in place within the
+/// same tick as the blob's last change is not seen.
 #[derive(Debug, PartialEq, Eq)]
 struct BlobFingerprint {
     identity: kache_fs::InodeId,
@@ -185,30 +189,18 @@ struct BlobFingerprint {
 }
 
 impl BlobFingerprint {
-    fn of_handle(file: &fs::File) -> std::io::Result<Self> {
-        Ok(Self::from_metadata(
-            kache_fs::handle_identity(file)?,
-            &file.metadata()?,
-        ))
-    }
-
     fn of_path(path: &Path) -> std::io::Result<Self> {
-        Ok(Self::from_metadata(
-            kache_fs::file_identity(path)?,
-            &fs::metadata(path)?,
-        ))
-    }
-
-    fn from_metadata(identity: kache_fs::InodeId, metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        Self {
+        let identity = kache_fs::file_identity(path)?;
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
             identity,
             len: metadata.len(),
             modified: metadata.modified().ok(),
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
+        })
     }
 }
 
@@ -402,6 +394,38 @@ fn is_blob_hash_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Whether the file at a blob's address holds a blob `size` bytes long. A
+/// file of another size does not hold the bytes its name is the digest of:
+/// a write cut short by a crash before a deferred flush leaves an empty file
+/// under a full blob's name (the 2026-12-05 power loss left 64).
+fn blob_in_place(blob: &Path, size: u64) -> bool {
+    fs::metadata(blob).is_ok_and(|meta| meta.is_file() && meta.len() == size)
+}
+
+/// Make a file at a blob's address that is not its blob ([`blob_in_place`]
+/// said no) replaceable by a rename: Windows refuses to rename over a
+/// read-only file, Unix does not ask. Best effort; a rename that still
+/// fails reports as it would have.
+fn replacing_foreign_blob(blob: &Path, size: u64) {
+    let Ok(meta) = fs::metadata(blob) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    tracing::warn!(
+        "blob {} is {} bytes, not the {size} its bytes take; replacing it",
+        blob.display(),
+        meta.len()
+    );
+    #[cfg(windows)]
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(blob, perms);
+    }
 }
 
 /// Best-effort unlink of a blob file (on Windows, clears read-only first).
@@ -768,9 +792,12 @@ fn record_store_copy_reason(reason: StoreCopyReason, bytes: u64) {
 }
 
 /// Durably materialize `source` into the content-addressed store at `blob`,
-/// unless the blob already exists: clone (or copy) to a unique temp, fsync,
-/// atomic rename, mark read-only. Idempotent — when the blob is present this
-/// is just a `stat`.
+/// unless the blob, `size` bytes long, already exists: clone (or copy) to a
+/// unique temp, fsync, atomic rename, mark read-only. Idempotent — when the
+/// blob is present this is just a `stat`. A file at `blob` of another size is
+/// not the blob ([`blob_in_place`]): the rename replaces it. Kept, it was
+/// reused by every later store of the same bytes, and those bytes missed
+/// for good.
 ///
 /// The temp is created by a CoW reflink first. Where the filesystem has no
 /// copy-on-write (ext4 without reflink, tmpfs), `allow_hardlink` — decided
@@ -790,18 +817,21 @@ fn record_store_copy_reason(reason: StoreCopyReason, bytes: u64) {
 /// want to verify its digest), `Ok(false)` when it was already present.
 #[cfg(test)]
 fn materialize_blob(source: &Path, blob: &Path, allow_hardlink: bool) -> Result<bool> {
-    materialize_blob_with_durability(source, blob, allow_hardlink, true)
+    let size = fs::metadata(source).map_or(0, |meta| meta.len());
+    materialize_blob_with_durability(source, blob, size, allow_hardlink, true)
 }
 
 fn materialize_blob_with_durability(
     source: &Path,
     blob: &Path,
+    size: u64,
     allow_hardlink: bool,
     durable: bool,
 ) -> Result<bool> {
-    if blob.is_file() {
+    if blob_in_place(blob, size) {
         return Ok(false);
     }
+    replacing_foreign_blob(blob, size);
     fs::create_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
     let bytes = fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     let ingest = std::cell::Cell::new(StoreIngest::Copy(StoreCopyReason::Other));
@@ -888,7 +918,7 @@ fn materialize_blob_with_durability(
         Ok(published) => published,
         Err(_e) if ro_failed.get() => {
             // Temp already cleaned by atomic_write_and_replace_with.
-            return materialize_blob_with_durability(source, blob, false, durable);
+            return materialize_blob_with_durability(source, blob, size, false, durable);
         }
         Err(e) => {
             // Hardlink path may have marked the source RO via the shared temp
@@ -1329,6 +1359,70 @@ pub fn blob_path_in_store_dir(store_dir: &Path, hash: &str) -> PathBuf {
 /// answer instead of waiting for it.
 /// How long a read-only store's connection waits for a lock.
 const READ_ONLY_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+/// [`BlobReach::accessed`]'s question: a search of `idx_entry_blobs_hash`
+/// for the blob's rows, the most recently stored first, then of the
+/// entries' key for each. Every row comes back, qualifying or not, so the
+/// walk can stop at [`BLOB_REACH_BUDGET`] (a row whose entry is gone answers
+/// NULL, which is not reached).
+const BLOB_REACH_SQL: &str = "SELECT entries.committed = 1
+         AND entries.last_accessed >= datetime(?2, 'unixepoch')
+     FROM entry_blobs
+     LEFT JOIN entries ON entries.cache_key = entry_blobs.cache_key
+     WHERE entry_blobs.hash = ?1
+     ORDER BY entry_blobs.rowid DESC";
+
+/// How long [`BlobReach::accessed`] walks one blob's rows, the most
+/// recently stored first (a blob's rows are written again with each store
+/// of an entry holding it). Most blobs belong to a few entries and are
+/// answered in well under a millisecond. One that hundreds of thousands
+/// share (the empty file's, which every binary's `.rmeta` is) was walked
+/// whole, oldest first, about 3.5 million page reads and 12 s under load,
+/// while every copy thread of the seeding waited for the connection. A
+/// blob not found reached within this time counts as not reached, and its
+/// unit is left to the cache. A bound by rows instead (the newest 256)
+/// also stopped such walks, but left out blobs whose newest reaching
+/// entry was further back, however fast the index answered.
+const BLOB_REACH_BUDGET: Duration = Duration::from_millis(250);
+
+/// Answers whether a blob is one of a committed entry stored or hit from a
+/// second on ([`Store::blob_reach`]). Its connection is its own, so threads
+/// may ask through it while the store serves its owner.
+#[derive(Debug)]
+pub struct BlobReach {
+    db: std::sync::Mutex<Connection>,
+    since: i64,
+    /// How long one question may walk a blob's rows ([`BLOB_REACH_BUDGET`]).
+    budget: Duration,
+}
+
+impl BlobReach {
+    /// Whether the blob `hash` is one of an entry committed and stored or hit
+    /// in the second `since` or later, among the rows read within the
+    /// budget.
+    pub fn accessed(&self, hash: &str) -> Result<bool> {
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut statement = db.prepare_cached(BLOB_REACH_SQL)?;
+        let mut rows = statement.query(params![hash, self.since])?;
+        let deadline = Instant::now() + self.budget;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, Option<bool>>(0)?.unwrap_or(false) {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                tracing::debug!(
+                    "stopped asking whether {hash} was reached after {:?}",
+                    self.budget
+                );
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+}
 
 /// A read-only store's connection: [`open_index_db_readonly`] with its busy
 /// timeout, checked to read. An index that cannot be read fails here, once,
@@ -2977,6 +3071,17 @@ fn is_retryable_sqlite_open_error(err: &SqlError) -> bool {
 }
 
 fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+    // A new index starts incremental, so that its free pages go back to the
+    // disk in short steps and never need a VACUUM (`index_compaction`). The
+    // mode holds only if set before the file's first page is written: on an
+    // empty file the pragma writes it itself, in a write transaction that a
+    // second process creating the file at once may find busy (the open
+    // retries). Only an empty file is asked: on another an incremental index
+    // would have its header written again.
+    let pages: i64 = db.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    if pages == 0 {
+        db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
+    }
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", mode.resolve().pragma_value())?;
     // Let concurrent writers retry for up to 5 s instead of failing immediately
@@ -4152,34 +4257,60 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         config: impl Into<Config>,
         options: StoreOptions,
     ) -> Result<Self> {
-        let config = config.into();
+        Self::open_read_only_index(config.into(), options, false)
+    }
+
+    /// Open an additional reader alongside this process's live WAL store.
+    /// Require the WAL files before opening and leave all access to the
+    /// index itself to SQLite, which manages the process's POSIX locks.
+    pub fn open_live_read_only(config: impl Into<Config>) -> Result<Self> {
+        Self::open_read_only_index(
+            config.into(),
+            StoreOptions::from_env(|name| std::env::var(name).ok()),
+            true,
+        )
+    }
+
+    fn open_read_only_index(config: Config, options: StoreOptions, live_wal: bool) -> Result<Self> {
         let db_path = config.index_db_path();
-        let mut header = [0u8; 20];
-        {
-            use std::io::Read;
-            let mut file = fs::File::open(&db_path)
-                .with_context(|| format!("read-only store: no index at {}", db_path.display()))?;
-            file.read_exact(&mut header).with_context(|| {
-                format!(
-                    "read-only store: reading the header of {}",
-                    db_path.display()
-                )
-            })?;
-        }
-        // Byte 18 of the SQLite header is the file format write version: 2 is WAL.
-        if header[18] == 2 {
-            for suffix in ["-wal", "-shm"] {
-                let mut side = db_path.clone().into_os_string();
-                side.push(suffix);
-                let side = PathBuf::from(side);
-                if !side.is_file() {
-                    anyhow::bail!(
-                        "read-only store: {} is in WAL mode and {} is missing, so its owner is not \
-                         running; a read-only open would create it",
-                        db_path.display(),
-                        side.display()
-                    );
-                }
+        let missing_side = ["-wal", "-shm"].into_iter().find_map(|suffix| {
+            let side = index_sidecar_path(&db_path, suffix);
+            (!side.is_file()).then_some(side)
+        });
+        anyhow::ensure!(
+            db_path.is_file(),
+            "read-only store: no index at {}",
+            db_path.display()
+        );
+        if let Some(side) = missing_side {
+            // Closing even a read-only descriptor outside SQLite can drop
+            // this process's locks. Only an external store can be probed to
+            // see whether it uses rollback journaling.
+            let needs_side_files = if live_wal {
+                true
+            } else {
+                let mut header = [0u8; 20];
+                use std::io::Read;
+                let mut file = fs::File::open(&db_path).with_context(|| {
+                    format!("read-only store: no index at {}", db_path.display())
+                })?;
+                file.read_exact(&mut header).with_context(|| {
+                    format!(
+                        "read-only store: reading the header of {}",
+                        db_path.display()
+                    )
+                })?;
+                // Byte 18 of the SQLite header is the write version: 2 is WAL.
+                header[18] == 2
+            };
+            if needs_side_files {
+                anyhow::bail!(
+                    "read-only store: {} is in WAL mode and {} is missing (removed, or last \
+                     closed by a Kache that did not keep it); a read-only open would create \
+                     it",
+                    db_path.display(),
+                    side.display()
+                );
             }
         }
         let busy_wait = READ_ONLY_BUSY_WAIT;
@@ -4596,6 +4727,23 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             .query_map(params![since], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(hashes)
+    }
+
+    /// Whether one blob at a time belongs to a committed entry stored or hit
+    /// in the second `since` (unix seconds) or later, among the rows read
+    /// newest first within [`BLOB_REACH_BUDGET`], on a read-only
+    /// connection of its own ([`BlobReach`]). Each question is one search of
+    /// `idx_entry_blobs_hash` and one of the entries' key, where
+    /// [`Self::blobs_accessed_since`] walks every blob row of the index and
+    /// looks up its entry: 35-60 s for a 5 GiB index on a loaded machine,
+    /// before a seeding could copy anything.
+    pub fn blob_reach(&self, since: i64) -> Result<BlobReach> {
+        let db = open_read_only_connection(&self.config.index_db_path(), READ_ONLY_BUSY_WAIT)?;
+        Ok(BlobReach {
+            db: std::sync::Mutex::new(db),
+            since,
+            budget: BLOB_REACH_BUDGET,
+        })
     }
 
     /// Associate a stable file with its already-known content hash, avoiding a
@@ -6393,7 +6541,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             // unlinked this blob between Phase 1 and now, re-materialize it
             // before we commit a reference to it — and verify the digest,
             // since the re-ingest reads the LIVE source (review finding #3).
-            self.rematerialize_and_verify(source, &file.hash, &file.name, *use_source_hardlink)?;
+            self.rematerialize_and_verify(
+                source,
+                &file.hash,
+                file.size,
+                &file.name,
+                *use_source_hardlink,
+            )?;
         }
         record_entry_blobs(conn, cache_key, &staged.meta.files)?;
         // The write lock is held from the statements above (record_entry_blobs
@@ -6733,13 +6887,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Move an already-verified artifact while the caller holds SQLite's writer
     /// lock. Rechecking the destination under that lock preserves a winner's
     /// inode, including one another entry has already flushed.
+    /// A file at the address that is not the blob's size is not its blob
+    /// ([`blob_in_place`]): the verified artifact replaces it.
     fn move_verified_blob(&self, entry_dir: &Path, file: &CachedFile) -> Result<bool> {
         let blob = self.blob_path(&file.hash);
-        if !blob.is_file() {
+        if !blob_in_place(&blob, file.size) {
             let artifact = entry_dir.join(&file.name);
             if !artifact.is_file() {
                 anyhow::bail!("verified restored blob vanished during batch import");
             }
+            replacing_foreign_blob(&blob, file.size);
             fs::create_dir_all(blob.parent().expect("blob path has a parent"))?;
             fs::rename(&artifact, &blob)?;
             set_blob_readonly(&blob);
@@ -7700,12 +7857,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         source: &Path,
         hash: &str,
+        size: u64,
         store_name: &str,
         allow_hardlink: bool,
     ) -> Result<()> {
         self.rematerialize_and_verify_via(
             source,
             hash,
+            size,
             store_name,
             allow_hardlink,
             materialize_blob_with_durability,
@@ -7716,12 +7875,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         source: &Path,
         hash: &str,
+        size: u64,
         store_name: &str,
         allow_hardlink: bool,
-        materialize: impl FnOnce(&Path, &Path, bool, bool) -> Result<bool>,
+        materialize: impl FnOnce(&Path, &Path, u64, bool, bool) -> Result<bool>,
     ) -> Result<()> {
         let blob_path = self.blob_path(hash);
-        if materialize(source, &blob_path, allow_hardlink, self.durable_writes())? {
+        if materialize(
+            source,
+            &blob_path,
+            size,
+            allow_hardlink,
+            self.durable_writes(),
+        )? {
             let actual = crate::file_hash::hash_file(&blob_path)?;
             if actual != hash {
                 anyhow::bail!(
@@ -8084,8 +8250,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Flush up to `limit` entries stored without an fsync: every blob and
     /// its shard directory, then the entry's `meta.json` and directory, and
-    /// mark them durable. Changed or unverifiable entries stay pending.
-    /// Returns how many entries were flushed.
+    /// mark them durable. Changed or unverifiable entries stay pending; a
+    /// damaged one ([`Self::pending_entry_is_damaged`]) is evicted, as a
+    /// lookup evicts it. Returns how many entries were flushed.
+    ///
+    /// The oldest pending entries are taken first, so a damaged entry left
+    /// pending was taken by every flush after it: once `limit` of them sat at
+    /// the head (a power loss's half-written entries, 2026-12-05), no entry
+    /// stored after them was flushed again, and every hit of one verified
+    /// its bytes. Evicted, a damaged blob also stops being adopted: a put
+    /// takes a blob of its output's size as its own, and an all-zero blob a
+    /// power loss left at full size (2026-12-04) kept the size, while
+    /// pending entries that no lookup would reach again kept its reference.
     pub fn flush_durability(&self, limit: usize) -> Result<usize> {
         self.refuse_write("flush durability")?;
         let keys: Vec<String> = {
@@ -8101,9 +8277,68 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         for key in keys {
             if self.flush_entry_durability(&key)? {
                 flushed += 1;
+            } else if self.pending_entry_is_damaged(&key) {
+                tracing::warn!(
+                    "cache entry {} cannot be flushed: its metadata or a blob is damaged, evicting",
+                    key.get(..16).unwrap_or(&key)
+                );
+                let _ = self.remove_entry(&key);
             }
         }
         Ok(flushed)
+    }
+
+    /// Whether a pending entry that did not flush never will: its
+    /// `meta.json` does not parse or describes other files than its row, or
+    /// a blob is of another size or holds other bytes than its name's. A
+    /// lookup evicts such an entry too. Anything that may pass is not damage
+    /// and the entry stays pending for a later flush: a file that cannot be
+    /// read now, a row or metadata changing meanwhile, a blob that is gone
+    /// (a put replacing a damaged blob unlinks it before it publishes the
+    /// new one).
+    fn pending_entry_is_damaged(&self, cache_key: &str) -> bool {
+        let pending_hash = || -> Option<String> {
+            self.db()
+                .query_row(
+                    "SELECT content_hash FROM entries
+                     WHERE cache_key = ?1 AND committed = 1 AND durable = 0",
+                    params![cache_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+        };
+        let Some(content_hash) = pending_hash() else {
+            return false;
+        };
+        let Ok(meta_bytes) = fs::read(self.entry_dir(cache_key).join("meta.json")) else {
+            return false;
+        };
+        // A put of the same key may commit a new row and metadata between
+        // the two reads: only a row that stayed as it was is judged.
+        let still_pending = || pending_hash().as_deref() == Some(content_hash.as_str());
+        let Ok(meta) = serde_json::from_slice::<EntryMeta>(&meta_bytes) else {
+            return still_pending();
+        };
+        if meta.cache_key != cache_key || compute_content_hash(&meta.files) != content_hash {
+            return still_pending();
+        }
+        for cached in &meta.files {
+            if !kache_format::is_blob_hash(&cached.hash) {
+                return still_pending();
+            }
+            let blob = self.blob_path(&cached.hash);
+            let damaged = match fs::metadata(&blob) {
+                Err(_) => false,
+                Ok(blob_meta) if !blob_meta.is_file() || blob_meta.len() != cached.size => true,
+                Ok(_) => crate::file_hash::hash_file(&blob).is_ok_and(|hash| hash != cached.hash),
+            };
+            if damaged {
+                return still_pending();
+            }
+        }
+        false
     }
 
     /// Verify and flush one pending entry before marking it durable. Changed,
@@ -8161,24 +8396,46 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // case keeps each verified handle open, so the identity check under
         // the lock proves the flushed file is still the published one. A
         // large entry cannot keep that many descriptors open: it keeps each
-        // blob's fingerprint instead (identity, size and change times), which
-        // a replaced or rewritten blob does not match.
+        // blob's fingerprint from before its bytes were read instead. Under
+        // the lock, a blob whose fingerprint moved, or that could not be
+        // verified here, is verified there, as every blob of such an entry
+        // was before.
         let sequential = meta.files.len() > DURABILITY_MAX_VERIFIED_HANDLES;
         let mut verified = Vec::new();
         let mut fingerprinted = Vec::new();
+        // After one blob fails its check here (a busy index on Windows, a
+        // damaged blob), the rest wait for the lock rather than each one
+        // trying again.
+        let mut checking = true;
         for cached in unique_files.values() {
-            let Some((blob, file)) = self.verify_pending_blob(cache_key, cached, &mut sync_file)
-            else {
-                return Ok(false);
-            };
             if sequential {
-                let Ok(fingerprint) = BlobFingerprint::of_handle(&file) else {
+                let blob = self.blob_path(&cached.hash);
+                let fingerprint = if checking {
+                    // Compared again under the lock, so a write while the
+                    // bytes are read or flushed moves it.
+                    let before = BlobFingerprint::of_path(&blob).ok();
+                    let flushed = self.verify_pending_blob(cache_key, cached, &mut sync_file, None);
+                    checking = flushed.is_some();
+                    // It stands for the file verified only when it names that
+                    // file: a path that named another inode meanwhile and the
+                    // first one again by the lock (on Windows, where no change
+                    // time tells) is verified under the lock.
+                    before.filter(|before| {
+                        flushed.as_ref().is_some_and(|(_, file)| {
+                            kache_fs::handle_identity(file).ok() == Some(before.identity)
+                        })
+                    })
+                } else {
+                    None
+                };
+                fingerprinted.push((cached, blob, fingerprint));
+            } else {
+                let Some(flushed) =
+                    self.verify_pending_blob(cache_key, cached, &mut sync_file, None)
+                else {
                     return Ok(false);
                 };
-                drop(file);
-                fingerprinted.push((blob, fingerprint));
-            } else {
-                verified.push((blob, file));
+                verified.push(flushed);
             }
         }
         // The metadata and its directory are flushed before the writer lock
@@ -8220,8 +8477,21 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 return Ok(false);
             }
         }
-        for (blob, fingerprint) in &fingerprinted {
-            if BlobFingerprint::of_path(blob).ok().as_ref() != Some(fingerprint) {
+        for (cached, blob, fingerprint) in &fingerprinted {
+            if let Some(fingerprint) = fingerprint
+                && BlobFingerprint::of_path(blob).ok().as_ref() == Some(fingerprint)
+            {
+                continue;
+            }
+            // The blob may have been replaced or rewritten since its flush, or
+            // its check before the lock failed: verify and flush it under the
+            // lock, as the path names it now.
+            let Some((blob, file)) =
+                self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx))
+            else {
+                return Ok(false);
+            };
+            if kache_fs::file_identity(&blob).ok() != Some(kache_fs::handle_identity(&file)?) {
                 return Ok(false);
             }
         }
@@ -8245,11 +8515,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         cache_key: &str,
         cached: &CachedFile,
         sync_file: &mut impl FnMut(&fs::File) -> std::io::Result<()>,
+        writer_guard: Option<&rusqlite::Transaction<'_>>,
     ) -> Option<(PathBuf, fs::File)> {
         let blob = self.blob_path(&cached.hash);
         let checked = (|| -> Result<fs::File> {
             let file = verify_durability_file(&blob, cached, sync_file, |path| {
-                self.open_pending_blob(path)
+                self.open_pending_blob(path, writer_guard)
             })?;
             crate::atomic::fsync_dir(blob.parent().expect("blob path has a parent"))?;
             Ok(file)
@@ -8267,15 +8538,29 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
     }
 
-    fn open_pending_blob(&self, path: &Path) -> Result<fs::File> {
+    fn open_pending_blob(
+        &self,
+        path: &Path,
+        writer_guard: Option<&rusqlite::Transaction<'_>>,
+    ) -> Result<fs::File> {
         // Windows needs a writable handle for FlushFileBuffers. Serialize
         // only the read-only-bit/open/restore window with other flushers and
         // publishers; hashing and fsync still run after this guard drops.
+        // A large entry's blob verified again under the lock already holds
+        // the writer transaction.
         #[cfg(windows)]
         let db = self.db();
         #[cfg(windows)]
-        let _writer =
-            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+        let _writer = if writer_guard.is_none() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let _ = writer_guard;
         Ok(open_published_file(path)?)
     }
 
@@ -8332,6 +8617,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             .db()
             .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
         Ok(count as usize)
+    }
+
+    /// Whether the store holds more than `limit` entries. Reads at most
+    /// `limit + 1` rows, where [`Self::entry_count`] reads them all.
+    pub fn entries_exceed(&self, limit: u64) -> Result<bool> {
+        let scan = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let count: i64 = self.db().query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM entries LIMIT ?1)",
+            [scan],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0) > limit)
     }
 
     /// Record which unit a freshly stored entry came from, by Cargo's

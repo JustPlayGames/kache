@@ -50,6 +50,23 @@ pub struct LongHold {
     pub in_statements: Duration,
 }
 
+// A clock a test moves by hand for its own thread (the trace callback runs
+// on the thread that steps the statement), so a hold it times cannot be
+// stretched by the machine stalling the test.
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Now, or this thread's test clock.
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
+
 /// Log each hold of the write lock on `db` that lasts [`LONG_LOCK_HOLD`],
 /// and tell the connection's turn at the lock (when it has one) each time a
 /// statement ends.
@@ -112,7 +129,7 @@ pub(crate) fn watch_with(
             match (hold.as_mut(), holds_write_lock) {
                 (None, true) => {
                     let mut started = Hold {
-                        since: Instant::now(),
+                        since: now(),
                         first_write: None,
                         first: None,
                         statements: 0,
@@ -128,7 +145,7 @@ pub(crate) fn watch_with(
                 (Some(_), false) => {
                     let Some(mut held) = hold.take() else { return };
                     held.in_statements += ran;
-                    let lasted = held.since.elapsed();
+                    let lasted = now().saturating_duration_since(held.since);
                     if lasted >= threshold {
                         report(Event::LongHold(&LongHold {
                             held: lasted,
@@ -239,24 +256,56 @@ mod tests {
         (db, seen)
     }
 
+    /// The threshold [`a_long_hold_is_reported_once_with_its_first_write`]
+    /// watches with.
+    const THRESHOLD: Duration = Duration::from_millis(400);
+    /// The test clock's step between statements: far past the threshold, and
+    /// past any real statement time, so `held` never clips `in_statements`.
+    const LONG: Duration = Duration::from_secs(3600);
+    /// A real pause between statements, which no stall shortens: the
+    /// statements' own time must leave it out.
+    const GAP: Duration = Duration::from_millis(300);
+
+    /// This thread's test clock, until dropped.
+    struct TestClock;
+
+    impl TestClock {
+        fn start() -> Self {
+            TEST_NOW.with(|now| now.set(Some(Instant::now())));
+            Self
+        }
+    }
+
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            TEST_NOW.with(|now| now.set(None));
+        }
+    }
+
+    fn advance(by: Duration) {
+        TEST_NOW.with(|now| now.set(now.get().map(|at| at + by)));
+    }
+
     /// Who held the write lock past the threshold is reported once, with
     /// the transaction's first write; a short hold, a deferred transaction's
     /// reads before its first write and a refused `BEGIN IMMEDIATE` are not
-    /// holds.
-    /// Far above a short transaction's time on a loaded machine.
-    const THRESHOLD: Duration = Duration::from_millis(400);
-    const LONG: Duration = Duration::from_millis(600);
-
+    /// holds. Holds are timed on this thread's test clock, which only
+    /// [`advance`] moves: a slow fsync or a stalled thread lengthens no hold
+    /// (on the real clock a short `BEGIN..COMMIT` took 400 ms under load).
+    /// [`a_writable_index_connection_logs_its_long_holds`] keeps the real
+    /// clock.
     #[test]
     fn a_long_hold_is_reported_once_with_its_first_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
+        let _clock = TestClock::start();
         let (db, seen) = watched(&path, THRESHOLD);
 
         db.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1); COMMIT")
             .unwrap();
         assert!(seen.lock().unwrap().is_empty(), "a short hold");
 
+        let real = Instant::now();
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
         db.execute("UPDATE t SET x = 2", []).unwrap();
         db.execute("INSERT INTO t VALUES (3)", []).unwrap();
@@ -264,20 +313,27 @@ mod tests {
         let (peer, peer_seen) = watched(&path, THRESHOLD);
         peer.busy_timeout(Duration::ZERO).unwrap();
         assert!(peer.execute_batch("BEGIN IMMEDIATE").is_err());
-        std::thread::sleep(LONG);
+        advance(LONG);
+        std::thread::sleep(GAP);
         db.execute_batch("COMMIT").unwrap();
+        let real = real.elapsed();
         let _ = peer.execute_batch("ROLLBACK");
         assert!(peer_seen.lock().unwrap().is_empty(), "the refused peer");
         {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1, "{seen:?}");
-            assert!(seen[0].held >= LONG, "{:?}", seen[0]);
+            assert_eq!(seen[0].held, LONG, "{:?}", seen[0]);
             assert_eq!(seen[0].first_write, "UPDATE t SET x = 2");
             assert_eq!(seen[0].statements, 3, "BEGIN, UPDATE, INSERT");
-            // The sleep ran between statements, outside SQLite.
+            // The step and the real gap came between statements, outside
+            // SQLite: only the statements' own time counts, which the real
+            // clock bounds less the gap. SQLite times each of the three
+            // counted (UPDATE, INSERT, COMMIT) in whole milliseconds of the
+            // wall clock: 50 ms covers that and a small step of that clock,
+            // far inside the gap.
             assert!(
-                seen[0].held - seen[0].in_statements >= LONG,
-                "{:?}",
+                seen[0].in_statements + GAP <= real + Duration::from_millis(50),
+                "{:?} in {real:?}",
                 seen[0]
             );
             assert_eq!(
@@ -290,7 +346,7 @@ mod tests {
         db.execute_batch("BEGIN").unwrap();
         db.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
             .unwrap();
-        std::thread::sleep(LONG);
+        advance(LONG);
         db.execute("DELETE FROM t WHERE x = 1", []).unwrap();
         db.execute_batch("COMMIT").unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1, "the reads held no lock");
@@ -306,15 +362,30 @@ mod tests {
         )
         .unwrap();
         let query = started.elapsed();
-        std::thread::sleep(LONG);
+        advance(LONG);
+        db.execute_batch("COMMIT").unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert_eq!(seen[1].held, LONG, "{seen:?}");
+            assert!(
+                seen[1].in_statements * 2 >= query,
+                "the query's {query:?} under the lock is counted: {:?}",
+                seen[1]
+            );
+        }
+
+        // A hold of the threshold is long; a nanosecond less is not.
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (5)").unwrap();
+        advance(THRESHOLD - Duration::from_nanos(1));
+        db.execute_batch("COMMIT").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2, "just short of the threshold");
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (6)").unwrap();
+        advance(THRESHOLD);
         db.execute_batch("COMMIT").unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(
-            seen[1].in_statements * 2 >= query,
-            "the query's {query:?} under the lock is counted: {:?}",
-            seen[1]
-        );
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[2].held, THRESHOLD, "{seen:?}");
     }
 
     /// Collects each event's target and message.

@@ -1,5 +1,10 @@
 //! Store maintenance the daemon runs when the machine looks quiet.
 //!
+//! A check runs every few minutes, and also as soon as a quiet spell begins
+//! (no wrapper request for [`QUIET_AFTER`]), once per spell: on a busy host
+//! the quiet spells are short, and a check every five minutes lands in few of
+//! them.
+//!
 //! Each check first heals drift in the blob index ([`crate::blob_heal`]) and
 //! then compacts `index.db` ([`crate::index_compact`]): a heal frees rows, and
 //! the compaction after it returns their pages to the disk. Both hold the
@@ -22,7 +27,16 @@ pub(crate) const QUIET_AFTER: Duration = Duration::from_secs(60);
 /// Delay before the first check, short enough that a daemon living for one
 /// CI job still gets one.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
+/// Regular checks: this long after the previous check ends.
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
+/// How often the loop looks, between checks, for a quiet spell no check has
+/// seen yet. A look reads the request clock, and the permit slots only once
+/// the clock says quiet.
+const QUIET_POLL: Duration = Duration::from_secs(15);
+/// Least time from the start of one check to an early one: a trickle of
+/// requests a little over a minute apart must not turn every gap into a
+/// full pass.
+const EARLY_GAP: Duration = Duration::from_secs(120);
 
 /// Monotonic record of the last wrapper request the daemon accepted.
 #[derive(Debug)]
@@ -60,8 +74,12 @@ impl RequestClock {
         self.last_ms.fetch_max(self.ms_at(at), Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     fn idle_at(&self, now: Instant) -> Duration {
-        let last = self.last_ms.load(Ordering::Relaxed);
+        self.idle_from(now, self.last_ms.load(Ordering::Relaxed))
+    }
+
+    fn idle_from(&self, now: Instant, last: u64) -> Duration {
         Duration::from_millis(self.ms_at(now).saturating_sub(last))
     }
 
@@ -72,10 +90,19 @@ impl RequestClock {
     }
 
     pub(crate) fn idle_for(&self) -> Duration {
-        if self.active.load(Ordering::Acquire) != 0 {
-            return Duration::ZERO;
+        self.idle_since_last().0
+    }
+
+    /// How long the machine has been idle and when the last request came,
+    /// from one read of the clock, so that the two belong to one spell.
+    fn idle_since_last(&self) -> (Duration, u64) {
+        // `active` first: a touch made before a build's end is then seen.
+        let active = self.active.load(Ordering::Acquire);
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if active != 0 {
+            return (Duration::ZERO, last);
         }
-        self.idle_at(Instant::now())
+        (self.idle_from(Instant::now(), last), last)
     }
 
     #[cfg(any(unix, windows, test))]
@@ -134,8 +161,19 @@ pub(crate) fn unix_now_secs() -> u64 {
 /// their own failures; one failing does not stop the other. The dedup slice
 /// runs only when the earlier steps left the gap free.
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) {
+    let started = Instant::now();
     let heal = crate::blob_heal::run(config, trigger);
+    let healed = started.elapsed();
     let compact = crate::index_compact::run(config, trigger);
+    if matches!(trigger, Trigger::Shutdown) {
+        // Shutdown's own step line holds the whole pass; this one says which
+        // half (the other steps never run at shutdown).
+        tracing::info!(
+            heal_ms = healed.as_millis() as u64,
+            compact_ms = (started.elapsed() - healed).as_millis() as u64,
+            "shutdown maintenance done"
+        );
+    }
     let discovered = crate::worktree_discovery::run(config, trigger);
     let cleaned = crate::target_cleanup::run(config, trigger);
     if gap_still_free(heal.as_ref(), compact.as_ref(), discovered, cleaned) {
@@ -168,13 +206,45 @@ fn heal_left_the_gap(outcome: &crate::blob_heal::Outcome) -> bool {
 }
 
 fn compact_left_the_gap(outcome: &crate::index_compact::Outcome) -> bool {
-    matches!(
-        outcome,
-        crate::index_compact::Outcome::NotNeeded | crate::index_compact::Outcome::Skipped(_)
-    )
+    use crate::index_compact::Outcome;
+    match outcome {
+        Outcome::NotNeeded | Outcome::Skipped(_) => true,
+        Outcome::Trimmed(trimmed) => trimmed.steps == 0,
+        Outcome::Attempted { .. } => false,
+    }
 }
 
-/// Check shortly after daemon start, then every few minutes. A check that
+/// The quiet spell a check that begins now serves: its last request's time
+/// when the machine is quiet ([`is_quiet`]), else none, so that a check that
+/// began before the spell, or while a permit was held, leaves it unserved.
+fn spell_served(
+    idle_for: Duration,
+    last_request_ms: u64,
+    permits: impl FnOnce() -> Option<u32>,
+) -> Option<u64> {
+    (idle_for >= QUIET_AFTER && is_quiet(permits(), idle_for)).then_some(last_request_ms)
+}
+
+/// Whether to check before the next regular check: the machine is quiet
+/// ([`is_quiet`]), no check has served this spell (`served`, from
+/// [`spell_served`]), and the last check began [`EARLY_GAP`] ago or more.
+/// One early check per spell; the regular ones go on. `permits` is read only
+/// when the rest holds.
+fn early_check_due(
+    idle_for: Duration,
+    last_request_ms: u64,
+    served: Option<u64>,
+    since_last_check: Duration,
+    permits: impl FnOnce() -> Option<u32>,
+) -> bool {
+    idle_for >= QUIET_AFTER
+        && served != Some(last_request_ms)
+        && since_last_check >= EARLY_GAP
+        && is_quiet(permits(), idle_for)
+}
+
+/// Check shortly after daemon start, then every few minutes, and early at
+/// the start of a quiet spell (looked for every [`QUIET_POLL`]). A check that
 /// finds nothing to do costs two index opens, one aggregate query over the
 /// blob tables and three PRAGMAs. With `auto_share_target_files` on, a quiet
 /// check also runs one short clone slice over the tracked targets.
@@ -184,10 +254,25 @@ pub(crate) fn spawn_periodic(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
-        let mut interval = tokio::time::interval(CHECK_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let permits = |config: &Config| crate::scheduler::permits_in_use(&config.cache_dir);
+        let mut next_check = tokio::time::Instant::now();
+        let mut last_check = next_check;
+        let mut served = None;
         loop {
-            interval.tick().await;
+            let now = tokio::time::Instant::now();
+            if now < next_check {
+                tokio::time::sleep(QUIET_POLL.min(next_check - now)).await;
+                let now = tokio::time::Instant::now();
+                let (idle, last) = clock.idle_since_last();
+                if now < next_check
+                    && !early_check_due(idle, last, served, now - last_check, || permits(&config))
+                {
+                    continue;
+                }
+            }
+            last_check = tokio::time::Instant::now();
+            let (idle, last) = clock.idle_since_last();
+            served = spell_served(idle, last, || permits(&config));
             let config = config.clone();
             let clock = clock.clone();
             let task = tokio::task::spawn_blocking(move || {
@@ -196,6 +281,7 @@ pub(crate) fn spawn_periodic(
             if let Err(error) = task.await {
                 tracing::warn!("store maintenance task panicked: {error}");
             }
+            next_check = tokio::time::Instant::now() + CHECK_INTERVAL;
         }
     })
 }
@@ -238,6 +324,56 @@ mod tests {
         assert_eq!(CHECK_INTERVAL, Duration::from_secs(300));
         // 2026-01-01: a clock stuck at 0 would make every record look fresh.
         assert!(unix_now_secs() > 1_767_225_600);
+    }
+
+    #[test]
+    fn a_quiet_spell_gets_one_early_check_that_found_it_quiet() {
+        let last = 7_000;
+        let free = || Some(0);
+        let held = || Some(1);
+        // A regular check 30 s into the spell found it busy, so it served
+        // nothing, and the spell still gets its early check once quiet and
+        // EARLY_GAP after that check began.
+        let served = spell_served(30 * SEC, last, free);
+        assert_eq!(served, None);
+        assert!(early_check_due(QUIET_AFTER, last, served, EARLY_GAP, free));
+        // So does one that began quiet by the clock while a permit was held.
+        let served = spell_served(QUIET_AFTER, last, held);
+        assert!(early_check_due(QUIET_AFTER, last, served, EARLY_GAP, free));
+        // A check that found the spell quiet served it: no second early one.
+        let served = spell_served(QUIET_AFTER, last, free);
+        assert_eq!(served, Some(last));
+        assert!(!early_check_due(
+            Duration::MAX,
+            last,
+            served,
+            Duration::MAX,
+            free
+        ));
+        // A new spell (a later last request) gets its own.
+        assert!(early_check_due(
+            QUIET_AFTER,
+            last + 1,
+            served,
+            EARLY_GAP,
+            free
+        ));
+        // None before the minute, while a permit is held, or within the gap.
+        assert!(!early_check_due(
+            QUIET_AFTER - SEC,
+            last,
+            None,
+            EARLY_GAP,
+            free
+        ));
+        assert!(!early_check_due(QUIET_AFTER, last, None, EARLY_GAP, held));
+        assert!(!early_check_due(
+            QUIET_AFTER,
+            last,
+            None,
+            EARLY_GAP - SEC,
+            free
+        ));
     }
 
     #[test]

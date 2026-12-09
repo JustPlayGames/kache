@@ -1273,11 +1273,11 @@ fn gc_summary_compares_deduplicated_blob_bytes_with_the_limit() {
     assert_eq!(store.total_size().unwrap(), 120);
     assert_eq!(store.physical_size().unwrap(), 60);
     assert_eq!(
-        gc_store_usage(&store, 90, None).unwrap(),
+        gc_store_usage(&store, 90, None, None).unwrap(),
         "60 B / 90 B · 2 entries"
     );
     assert_eq!(
-        gc_store_usage(&store, 0, None).unwrap(),
+        gc_store_usage(&store, 0, None, None).unwrap(),
         "60 B / 0 B · 2 entries"
     );
 }
@@ -3986,6 +3986,8 @@ fn save_manifest_config(
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -5834,29 +5836,38 @@ fn cache_limit_note_names_the_disk_share_budget() {
         ByteSize(200 * GIB)
     );
     // 20% of 200 GiB is 40 GiB, inside the floor and the cap.
-    assert_eq!(cache_limit_note(0, 40 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(1, 40 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(2, 40 * GIB, Some(200 * GIB)), "");
-    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB)), "");
+    assert_eq!(cache_limit_note(0, 40 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(1, 40 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(2, 40 * GIB, Some(200 * GIB), None), "");
+    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB), None), "");
     // 20% of 1 GiB rounds to 0, then the floor raises the budget to 10 GiB.
-    let floor = cache_limit_note(0, 10 * GIB, Some(GIB));
+    let floor = cache_limit_note(0, 10 * GIB, Some(GIB), None);
     assert!(floor.contains("floor"), "{floor}");
     assert!(floor.contains("floor 10.0 GiB"), "{floor}");
     assert!(floor.contains(&ByteSize(GIB).to_string()), "{floor}");
     // 20% of 4000 GiB is 800 GiB, then the cap lowers the budget to 100 GiB.
-    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB));
+    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB), None);
     assert!(cap.contains("cap"), "{cap}");
     assert!(cap.contains("cap 100.0 GiB"), "{cap}");
     assert_eq!(
-        cache_limit_note(0, 50 * GIB, None),
+        cache_limit_note(0, 50 * GIB, None, None),
         " (default; disk size unknown)"
     );
     assert_eq!(
-        cache_limit_note(1, 50 * GIB, Some(0)),
+        cache_limit_note(1, 50 * GIB, Some(0), None),
         " (default; disk size unknown)"
     );
-    assert_eq!(cache_limit_note(0, 0, Some(0)), "");
-    assert_eq!(cache_limit_note(0, 49 * GIB, None), "");
+    assert_eq!(cache_limit_note(0, 0, Some(0), None), "");
+    assert_eq!(cache_limit_note(0, 49 * GIB, None, None), "");
+    // An explicit 10% of 4000 GiB is 400 GiB, with no cap.
+    assert_eq!(
+        cache_limit_note(0, 400 * GIB, Some(4000 * GIB), Some(10)),
+        format!(" (10% of {}, floor 10.0 GiB)", ByteSize(4000 * GIB))
+    );
+    assert_eq!(
+        cache_limit_note(0, 100 * GIB, Some(4000 * GIB), Some(10)),
+        ""
+    );
 }
 
 #[test]
@@ -6442,6 +6453,9 @@ fn build_event(
         restore_copy_permission_bytes: 0,
         restore_copy_exclusive_bytes: 0,
         restore_copy_other_bytes: 0,
+        restore_copy_writable_bytes: 0,
+        restore_copy_executable_bytes: 0,
+        restore_copy_exclusive_executable_bytes: 0,
         root: String::new(),
         passthrough_reason: String::new(),
         skip_reason: String::new(),
@@ -9479,7 +9493,7 @@ fn clean_skips_a_directly_started_program_but_removes_an_idle_sibling() {
     assert!(failed.is_empty());
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].reason, TARGET_IN_USE);
-    assert!(busy.join("sleep").exists());
+    assert!(busy.join("fixture").exists());
     assert!(!idle.exists());
     drop(child);
 }
@@ -10632,6 +10646,47 @@ fn clean_units_without_a_receipt_keeps_files_in_preview_and_confirmed_modes() {
 }
 
 #[test]
+fn clean_units_removes_outdated_dependency_units_without_a_receipt() {
+    use crate::unit_outdated::tests::{Layout, bumped_workspace};
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let target = dir.path().join("target");
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(cache.path().join("cache"));
+    Store::open(&config)
+        .unwrap()
+        .remember_target_root(&target, dir.path())
+        .unwrap();
+    let mut lines = Vec::new();
+    clean_units_with_output(&config, None, true, false, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("2 outdated units")),
+        "{lines:?}"
+    );
+    assert!(
+        gone.iter().all(|fingerprint| fingerprint.exists()),
+        "a preview removes nothing"
+    );
+    lines.clear();
+    clean_units_with_output(&config, None, false, true, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("Removed 2 obsolete units"),
+        "{lines:?}"
+    );
+    assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+    assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
+}
+
+#[test]
 fn unit_cleanup_excludes_other_workspaces_and_replaced_selected_targets() {
     let dir = tempfile::tempdir().unwrap();
     let config = crate::test_support::test_config(dir.path().join("cache"));
@@ -10733,6 +10788,45 @@ fn unit_cleanup_requires_both_ready_evidence_and_current_target_identity() {
     std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
     assert!(!unit_cleanup_ready(&root, &ready));
     assert!(!unit_cleanup_ready(&root, &unavailable));
+}
+
+#[test]
+fn outdated_units_go_only_when_found_in_the_target_that_was_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let config = crate::test_support::test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    let root = store.tracked_target_roots(0).unwrap().pop().unwrap();
+    let found = crate::unit_prune::Pruned {
+        units: 1,
+        ..Default::default()
+    };
+    assert!(outdated_cleanup_ready(&root, &found));
+    assert!(!outdated_cleanup_ready(&root, &Default::default()));
+    std::fs::rename(&target, workspace.join("retained-old-target")).unwrap();
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    assert!(!outdated_cleanup_ready(&root, &found));
+}
+
+#[test]
+fn the_outdated_unit_line_appears_only_when_some_were_found() {
+    assert_eq!(render_outdated_units("target", &Default::default()), None);
+    let one = crate::unit_prune::Pruned {
+        units: 1,
+        bytes: 2048,
+        ..Default::default()
+    };
+    assert!(
+        render_outdated_units("target", &one)
+            .unwrap()
+            .contains("1 outdated unit (")
+    );
 }
 
 #[test]

@@ -2202,6 +2202,8 @@ mod tests {
                 input_prediction_retention_days: None,
                 auto_clean_adaptive_idle_hours: None,
                 auto_clean_superseded_executables: None,
+                auto_clean_outdated_units: None,
+                local_max_share: None,
                 target_liveness: None,
                 seed_new_targets: None,
                 build_script_hermetic: None,

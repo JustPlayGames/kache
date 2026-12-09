@@ -1,6 +1,7 @@
 //! Compiler tasks reuse the daemon process. Preparation owns every resource
 //! before Commit, and never starts compiler work.
 
+use super::execution_policy::unfinished_reply;
 use super::*;
 use crate::invocation::{
     InvocationContext, InvocationEnv, io::InvocationIo, process::Cancellation,
@@ -340,6 +341,18 @@ async fn write_reply(stream: &TokioStream, reply: &ExecutionReply) -> Result<()>
     Ok(())
 }
 
+/// Give a compile the client may already have committed back before it
+/// started, so the client compiles it locally (upstream #2121).
+async fn hand_back(stream: &TokioStream, reason: &str) -> Result<()> {
+    write_reply(
+        stream,
+        &ExecutionReply::Fallback {
+            reason: reason.into(),
+        },
+    )
+    .await
+}
+
 pub(super) async fn handle(
     connection: &Arc<TokioStream>,
     reader: &mut BufReader<&TokioStream>,
@@ -426,7 +439,9 @@ pub(super) async fn handle(
     write_reply(stream, &ExecutionReply::Prepared).await?;
     let mut frame = Vec::new();
     let commit = tokio::select! {
-        _ = lifecycle.draining() => return Ok(()),
+        // The client may already have written Commit: closing silently would
+        // leave it to find a lost compile. Nothing has run: hand it back.
+        _ = lifecycle.draining() => return hand_back(stream, "daemon is shutting down").await,
         result = tokio::time::timeout(PREPARE_TIMEOUT, read_bounded_line(reader, &mut frame)) => result??,
     }.context("compiler client disconnected before Commit")?;
     let _: ExecutionCommand = serde_json::from_str(&commit)?;
@@ -453,14 +468,21 @@ pub(super) async fn handle(
         let _activity = activity;
         let _permit = permit;
         let _client = crate::invocation::ClientScope::enter(client_pid);
-        match entry {
+        // Read once the compile returned, and dropped with the worker so that
+        // the client's streams close when it ends, as before.
+        let io = context.io.clone();
+        let result = match entry {
             ExecutionEntry::Compiler => crate::run_compiler_invocation(&args, context),
             ExecutionEntry::Original => {
                 crate::run_original_compiler_invocation(&args, context, &executable)
             }
-        }
+        };
+        (result, io.output_written())
     });
     let mut unexpected = [0; 1];
+    // A drain lets an accepted compile finish (shutdown waits for it up to
+    // `COMPILE_DRAIN_BOUND`): unlike upstream #2121, it is not cancelled and
+    // handed back, which would throw its work away to compile it again.
     let result = tokio::select! {
         result = &mut worker => result,
         disconnected = reader.read(&mut unexpected) => {
@@ -470,11 +492,12 @@ pub(super) async fn handle(
             return Ok(());
         }
     };
+    // A pipeline error before any output is a cache failure, not a build
+    // failure: the worker has returned, so the compile's children are reaped
+    // and the client compiles it locally (upstream #2121).
     let reply = match result {
-        Ok(Ok(exit_code)) => ExecutionReply::Complete { exit_code },
-        Ok(Err(error)) => ExecutionReply::Failed {
-            message: format!("{error:#}"),
-        },
+        Ok((Ok(exit_code), _)) => ExecutionReply::Complete { exit_code },
+        Ok((Err(error), written)) => unfinished_reply(written, format!("{error:#}")),
         Err(error) => ExecutionReply::Failed {
             message: format!("compiler worker failed: {error}"),
         },
@@ -1348,6 +1371,7 @@ mod tests {
                         assert!(writer.is_none());
                     }
                 }
+                assert!(received.io.output_written());
                 assert_eq!(std::fs::read(&paths[0]).unwrap(), b"");
                 assert_eq!(std::fs::read(&paths[1]).unwrap(), b"stdout");
                 assert_eq!(std::fs::read(&paths[2]).unwrap(), b"stderr");
@@ -1722,6 +1746,19 @@ mod tests {
         let (stream, _) = prepare_client(&socket, request(&args, &context), &context).await;
         lifecycle.start_drain();
         assert!(server.await.unwrap()[0].is_ok());
+        // The client may already have written Commit: it is told to compile
+        // locally instead of finding the connection closed.
+        let line = read_bounded_line(&mut BufReader::new(&stream), &mut Vec::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                serde_json::from_str(&line).unwrap(),
+                ExecutionReply::Fallback { .. }
+            ),
+            "{line}"
+        );
         drop(stream);
         assert!(!path.join("record").exists());
         assert_eq!(daemon.execution_workers.available_permits(), 1);

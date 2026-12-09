@@ -176,15 +176,42 @@ pub(crate) fn record_cargo_home(target_dir: &Path, cargo_home: &Path) {
     let Ok(mut staged) = builder.tempfile_in(&profile) else {
         return;
     };
-    if std::io::Write::write_all(&mut staged, text.as_bytes()).is_ok() {
-        let _ = staged.persist(profile.join(CARGO_HOME_RECORD));
+    if std::io::Write::write_all(&mut staged, text.as_bytes()).is_err() {
+        return;
     }
+    // Windows refuses the rename while a reader holds the note: wait that
+    // out rather than leave the earlier home noted.
+    let note = profile.join(CARGO_HOME_RECORD);
+    let mut staged = Some(staged);
+    let _ = kache_store::atomic::retry_transient(
+        || match staged.take() {
+            Some(file) => file.persist(&note).map(drop).map_err(|refused| {
+                staged = Some(refused.file);
+                refused.error
+            }),
+            None => Ok(()),
+        },
+        kache_store::atomic::is_transient_rename_error,
+    );
 }
 
 /// The home [`record_cargo_home`] noted for `target_dir`, if any.
 fn recorded_cargo_home(target_dir: &Path) -> Option<PathBuf> {
-    let home = std::fs::read_to_string(target_dir.join(PROFILE).join(CARGO_HOME_RECORD)).ok()?;
+    let home = read_cargo_home_note(target_dir).ok()?;
     (!home.is_empty()).then(|| PathBuf::from(home))
+}
+
+/// The note [`record_cargo_home`] keeps for `target_dir`, as it reads. On
+/// Windows a note another worker renames over can refuse its readers for a
+/// moment (access denied or a sharing violation: see
+/// [`kache_store::atomic::retry_transient`]), and a seeding then took the
+/// donor's home for unknown: that is waited out. Off Windows it is one read.
+fn read_cargo_home_note(target_dir: &Path) -> std::io::Result<String> {
+    let note = target_dir.join(PROFILE).join(CARGO_HOME_RECORD);
+    kache_store::atomic::retry_transient(
+        || std::fs::read_to_string(&note),
+        kache_store::atomic::is_transient_rename_error,
+    )
 }
 
 /// The file a worktree pool puts in each member's own Cargo home
@@ -980,47 +1007,6 @@ fn outputs_by_hash(profile: &Path) -> HashMap<String, Vec<PathBuf>> {
     index
 }
 
-/// The files rustc or a build script left in each unit's directory of the
-/// per-unit layout (`build/<pkg>/<hash>/out/`), by unit hash: what
-/// [`outputs_by_hash`] is for the shared layout, read to tell a check's
-/// units ([`metadata_only`]). Copies take the unit's whole directory.
-fn per_unit_outputs(profile: &Path) -> HashMap<String, Vec<PathBuf>> {
-    per_unit_dirs(profile)
-        .into_iter()
-        .map(|(dir, _, hash)| (hash, entries(&dir.join("out"))))
-        .collect()
-}
-
-/// Every unit directory of a per-unit `profile` (`build/<pkg>/<hash>` with
-/// its `fingerprint/`), with its package and hash.
-fn per_unit_dirs(profile: &Path) -> Vec<(PathBuf, String, String)> {
-    subdirectories(&profile.join("build"))
-        .into_iter()
-        .flat_map(|package| {
-            let name = file_name(&package);
-            subdirectories(&package)
-                .into_iter()
-                .filter(|unit| {
-                    crate::cargo_layout::is_unit_hash(&file_name(unit))
-                        && unit.join("fingerprint").is_dir()
-                })
-                .map(move |unit| {
-                    let hash = file_name(&unit);
-                    (unit, name.clone(), hash)
-                })
-        })
-        .collect()
-}
-
-/// A profile's outputs by unit hash in its layout ([`outputs_by_hash`],
-/// [`per_unit_outputs`]).
-fn outputs_of(profile: &Path, layout: Layout) -> HashMap<String, Vec<PathBuf>> {
-    match layout {
-        Layout::Shared => outputs_by_hash(profile),
-        Layout::PerUnit => per_unit_outputs(profile),
-    }
-}
-
 /// Every unit hash in a `deps/` file name: 16 hex digits after a `-`,
 /// followed by a `.` or the end of the name.
 fn unit_hashes(name: &str) -> impl Iterator<Item = &str> {
@@ -1157,7 +1143,7 @@ fn is_stored_blob(
     let now = FileFingerprint::from_metadata(file, &metadata);
     if let Some((stamp, hash)) = recorded.get(&now.path) {
         let blob = kache_store::blob_path_in_store_dir(store, hash);
-        if *stamp == now {
+        if *stamp == now || holds_handle_stamp(file, stamp) {
             return blob.is_file().then(|| (hash.clone(), None));
         }
         if is_blob_inode(&metadata, &blob) {
@@ -1170,6 +1156,25 @@ fn is_stored_blob(
     }
     let settled = stamp_is_settled(&now, observed_ns).then_some(now);
     Some((hash, settled))
+}
+
+/// Whether `file` still has the stamp `stamp` its memo row was written with,
+/// read from a handle. On Windows the hash memo stamps a file that way
+/// ([`FileFingerprint::from_path`]: the change time and the file index),
+/// which a plain stat cannot give (its creation time and no index), so a
+/// stamp read from the stat never matched a row there and every donor
+/// artifact was read back, as before bf535493.
+///
+/// [`FileFingerprint::from_path`]: kache_store::file_hash::FileFingerprint::from_path
+#[cfg(windows)]
+fn holds_handle_stamp(file: &Path, stamp: &kache_store::file_hash::FileFingerprint) -> bool {
+    kache_store::file_hash::FileFingerprint::from_path(file).is_ok_and(|now| now == *stamp)
+}
+
+/// Off Windows a stat gives the memo's whole stamp: nothing more to read.
+#[cfg(not(windows))]
+fn holds_handle_stamp(_: &Path, _: &kache_store::file_hash::FileFingerprint) -> bool {
+    false
 }
 
 /// Whether `metadata` is of the inode at `blob`, and nobody may write it.
@@ -1290,6 +1295,16 @@ fn copy_unit(
             Layout::Shared => out.with_file_name(crate::build_script::LAUNCH_RECORD),
         };
         pin_launcher(from, to, &record, deadline, &counts.pins)?;
+    }
+    // No pin to copy on Windows, but a torn launcher is left out all the same.
+    #[cfg(windows)]
+    if build_dir {
+        let out = build_script_out_dir(from, layout, unit);
+        let record = match layout {
+            Layout::PerUnit => out.join(crate::build_script::LAUNCH_RECORD),
+            Layout::Shared => out.with_file_name(crate::build_script::LAUNCH_RECORD),
+        };
+        refuse_torn_launcher(&record)?;
     }
     match layout {
         Layout::PerUnit => {
@@ -2565,10 +2580,15 @@ pub(crate) fn seed_for_lane(
                 let mut held = read.held;
                 held.retain(|unit| packages.contains(&unit.package));
                 let order = in_build_order(&from, layout, held);
-                (read.deps, order, read.demand, read.graph)
+                // A per-unit donor's units are copied from their own
+                // directories: no `deps/` index.
+                let deps = match layout {
+                    Layout::Shared => read.deps,
+                    Layout::PerUnit => HashMap::new(),
+                };
+                (deps, order, read.demand, read.graph)
             }
             None => {
-                let deps = outputs_of(&from, layout);
                 // A check reads them for its demand till the limit; a build
                 // that names its packages only till the deadline, and then is
                 // given every unit.
@@ -2578,13 +2598,30 @@ pub(crate) fn seed_for_lane(
                     deadline.soft
                 };
                 let reading = Instant::now();
-                let graph = (check_lane || target.named.is_some())
-                    .then(|| UnitGraph::read(&from, layout, copy_threads(), until))
+                let wants_graph = check_lane || target.named.is_some();
+                let reads = if check_lane {
+                    UnitReads::AndOutputs
+                } else {
+                    UnitReads::Fingerprints
+                };
+                let mut graph = wants_graph
+                    .then(|| UnitGraph::read(&from, layout, reads, copy_threads(), until))
                     .flatten();
                 read = graph.is_some().then(|| reading.elapsed());
+                if wants_graph && graph.is_none() {
+                    tracing::debug!(
+                        "{}: fingerprints not read by the deadline; every unit is given",
+                        from.display()
+                    );
+                }
+                let outputs = UnitGraph::take_outputs(graph.as_mut(), &from, layout);
                 let demand = check_lane
-                    .then(|| graph.as_ref()?.check_demand(&registry, &deps))
+                    .then(|| graph.as_ref()?.check_demand(&registry, &outputs))
                     .flatten();
+                let deps = match layout {
+                    Layout::Shared => outputs,
+                    Layout::PerUnit => HashMap::new(),
+                };
                 (deps, units(&from, layout, packages), demand, graph)
             }
         };
@@ -2804,8 +2841,31 @@ pub(crate) fn seed_for_lane(
 /// copies a seeding where 4 were needed.
 type Pins = std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>;
 
+/// Whether the donor's launch record `record` (none is fine) and the
+/// launcher and script it names are whole: a launcher a power loss tore
+/// ([`crate::build_script::torn_launcher`]) is an error, and the unit is not
+/// seeded. On Unix `pin_launcher` checks it.
+#[cfg(windows)]
+fn refuse_torn_launcher(record: &Path) -> std::io::Result<()> {
+    let bytes = match std::fs::read(record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let directory = record.parent().unwrap_or(Path::new(""));
+    if crate::build_script::torn_launcher(directory, &bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "torn build-script launcher",
+        ));
+    }
+    Ok(())
+}
+
 /// Copy the executable this unit's launcher needs before publishing the unit.
 /// Each profile owns its inode, including pins inherited from older donors.
+/// A launcher a power loss tore ([`crate::build_script::torn_launcher`]) is
+/// an error: the unit is not seeded.
 /// One thread of a seeding copies a pin while the others needing it wait.
 #[cfg(unix)]
 fn pin_launcher(
@@ -2819,6 +2879,9 @@ fn pin_launcher(
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid launcher pin path");
+    let directory = record.parent().ok_or_else(invalid)?;
     let record = match std::fs::read(record) {
         Ok(record) => record,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2827,8 +2890,14 @@ fn pin_launcher(
     if Instant::now() >= deadline {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
-    let invalid =
-        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid launcher pin path");
+    // A launcher a power loss tore in the donor would fail the new target's
+    // build: leave the unit to Cargo, and kache installs a whole one.
+    if crate::build_script::torn_launcher(directory, &record) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "torn build-script launcher",
+        ));
+    }
     let relative = record.split(|&byte| byte == 0).nth(1).ok_or_else(invalid)?;
     let relative = Path::new(OsStr::from_bytes(relative));
     let mut parts = relative.components();
@@ -3026,19 +3095,12 @@ fn check_units(
     registry: &BTreeSet<String>,
     packages: &BTreeSet<String>,
 ) -> usize {
-    CheckRead::of(
-        profile,
-        Layout::Shared,
-        registry,
-        packages,
-        1,
-        Instant::now() + SEED_LIMIT,
-    )
-    .units()
+    CheckRead::of(profile, Layout::Shared, registry, packages, 1, Instant::now() + SEED_LIMIT)
+        .units()
 }
 
-/// What ranking reads of a shared-layout donor for a check: its outputs by
-/// unit hash ([`outputs_by_hash`]), its units of the packages asked for, and
+/// What ranking reads of a donor for a check, in either layout: its
+/// outputs by unit hash ([`UnitGraph::take_outputs`]), its units of the packages asked for, and
 /// what its workspace check used ([`UnitGraph::check_demand`]). The donor ranked first
 /// is seeded from the same read, taken moments before: every file a unit's
 /// copy takes is still read under the donor's lock, and a unit Cargo builds
@@ -3058,6 +3120,10 @@ impl CheckRead {
     /// Its fingerprints read by `threads` until `until` ([`UnitGraph::check_demand`]):
     /// a read cut short ranks the donor by its checked units and gives it
     /// every unit, as a donor without a workspace check.
+    ///
+    /// In the per-unit layout the outputs come with the fingerprints, so a
+    /// read cut short ranks the donor by none: such a donor would give
+    /// every unit, the copy this ranking keeps a check from.
     fn of(
         profile: &Path,
         layout: Layout,
@@ -3066,9 +3132,9 @@ impl CheckRead {
         threads: usize,
         until: Instant,
     ) -> Self {
-        let deps = outputs_of(profile, layout);
         let held = units_by_name(profile, layout, packages);
-        let graph = UnitGraph::read(profile, layout, threads, until);
+        let mut graph = UnitGraph::read(profile, layout, UnitReads::AndOutputs, threads, until);
+        let deps = UnitGraph::take_outputs(graph.as_mut(), profile, layout);
         let demand = graph
             .as_ref()
             .and_then(|graph| graph.check_demand(registry, &deps));
@@ -3097,18 +3163,46 @@ impl CheckRead {
     }
 }
 
-/// Are the unit's `deps/` outputs metadata alone (`.rmeta`, `.d`), as a
-/// check writes them?
+/// Are the unit's outputs (its `deps/` files in the shared layout, its
+/// `out/` in the per-unit one) metadata alone (`.rmeta`, `.d`), as a check
+/// writes them? Kache's own files beside them ([`kache_side_file`]) are
+/// no outputs.
+///
+/// In the shared layout a unit's `.kache-unit` side file sits in `deps/`
+/// under the unit's hash ([`outputs_by_hash`] keeps it, for the copy), and
+/// judged with it no unit was ever metadata alone: a donor that had only
+/// checked its workspace gave a check no demand, and so every unit.
 fn metadata_only(deps: &HashMap<String, Vec<PathBuf>>, hash: &str) -> bool {
     deps.get(hash).is_some_and(|files| {
-        !files.is_empty()
-            && files.iter().all(|file| {
+        let mut outputs = files
+            .iter()
+            .filter(|file| !kache_side_file(file))
+            .peekable();
+        outputs.peek().is_some()
+            && outputs.all(|file| {
                 matches!(
                     file.extension().and_then(OsStr::to_str),
                     Some("rmeta" | "d")
                 )
             })
     })
+}
+
+/// Whether `file` is kache's own beside a unit's outputs (a `.kache-unit`
+/// side file, a build script's `.kache-launch`), not the compiler's.
+fn kache_side_file(file: &Path) -> bool {
+    file_name(file).contains(".kache-")
+}
+
+/// The compiler's outputs of one unit directory of a per-unit profile:
+/// the files in its `out/` but kache's own beside them ([`kache_side_file`]),
+/// for [`metadata_only`], as [`outputs_by_hash`] indexes a shared-layout
+/// profile's `deps/`.
+fn unit_outputs(unit: &Path) -> Vec<PathBuf> {
+    entries(&unit.join("out"))
+        .into_iter()
+        .filter(|file| !kache_side_file(file))
+        .collect()
 }
 
 /// What Cargo writes to `CACHEDIR.TAG` in a target directory it creates.
@@ -3272,20 +3366,53 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// What a shared-layout donor's fingerprints say of its units: the
-/// fingerprints of the dependencies each one's `.json` names, and the unit
-/// each fingerprint is of ([`read_fingerprints`]).
+/// What [`UnitGraph::read`] reads of each unit of a per-unit profile
+/// besides its fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitReads {
+    /// Its fingerprints alone: a build that names its packages.
+    Fingerprints,
+    /// Its `out/` too ([`UnitGraph::outputs`]): a check, whose demand is
+    /// judged by what each unit wrote.
+    AndOutputs,
+}
+
+/// What a donor's fingerprints say of its units: the fingerprints of the
+/// dependencies each one's `.json` names, and the unit each fingerprint is
+/// of ([`read_fingerprints`]). Read in either layout: Cargo writes the same
+/// fingerprint files to `.fingerprint/<pkg>-<hash>/` and, since Cargo 1.100,
+/// to each unit's own `build/<pkg>/<hash>/fingerprint/`.
 struct UnitGraph {
     /// Each unit's name (`<package>-<hash>`), package and hash.
     units: Vec<(String, String, String)>,
     by_fingerprint: HashMap<String, String>,
     edges: HashMap<String, Vec<String>>,
+    /// In the per-unit layout, each unit's outputs by its hash, read with
+    /// its fingerprints ([`unit_outputs`]), for [`Self::check_demand`] as
+    /// [`outputs_by_hash`] gives a shared-layout profile's; taken with
+    /// [`Self::take_outputs`]. Empty for the shared layout.
+    outputs: HashMap<String, Vec<PathBuf>>,
 }
 
 impl UnitGraph {
-    /// Every unit's fingerprints in `profile`, read by `threads` until
-    /// `until`; `None` when one cannot be read in time.
-    fn read(profile: &Path, layout: Layout, threads: usize, until: Instant) -> Option<Self> {
+    /// Every unit's fingerprints in `profile` of `layout`, read by
+    /// `threads` until `until`; `None` when one cannot be read in time.
+    ///
+    /// Read from the shared layout alone, the graph was gone for every
+    /// donor once a workspace moved to Cargo 1.100's per-unit layout, and
+    /// with it the narrowing to a named build's packages and to a check's
+    /// demand: a new checkout's first `cargo xtask`, which reaches about
+    /// 500 units, waited the whole 60 s limit while 2,800-5,200 of a
+    /// donor's 7,000 units were copied (2-19 GiB a checkout), most of them
+    /// never read (2026-12-05: 65 % of the units, 73 % of the bytes, in the
+    /// ten new checkouts measured).
+    fn read(
+        profile: &Path,
+        layout: Layout,
+        reads: UnitReads,
+        threads: usize,
+        until: Instant,
+    ) -> Option<Self> {
         let units: Vec<(PathBuf, String, String)> = match layout {
             Layout::Shared => subdirectories(&profile.join(".fingerprint"))
                 .into_iter()
@@ -3296,28 +3423,64 @@ impl UnitGraph {
                     Some((unit, package, hash))
                 })
                 .collect(),
-            Layout::PerUnit => per_unit_dirs(profile)
+            // The unit's directory: its `fingerprint/` and `out/` are both
+            // read by the reading threads, under the deadline. A unit without
+            // a fingerprint reads as one that uses nothing, and is never
+            // copied ([`units_by_name`]).
+            Layout::PerUnit => subdirectories(&profile.join("build"))
                 .into_iter()
-                .map(|(dir, package, hash)| (dir.join("fingerprint"), package, hash))
+                .flat_map(|package| {
+                    let name = file_name(&package);
+                    subdirectories(&package)
+                        .into_iter()
+                        .filter_map(move |unit| {
+                            let hash = file_name(&unit);
+                            crate::cargo_layout::is_unit_hash(&hash)
+                                .then(|| (unit, name.clone(), hash))
+                        })
+                })
                 .collect(),
         };
-        let read = read_in_parallel(&units, threads, until, |(unit, _, _)| {
-            read_fingerprints(unit)
+        let read = read_in_parallel(&units, threads, until, |(unit, _, _)| match layout {
+            Layout::Shared => Some((read_fingerprints(unit)?, None)),
+            Layout::PerUnit => Some((
+                read_fingerprints(&unit.join("fingerprint"))?,
+                (reads == UnitReads::AndOutputs).then(|| unit_outputs(unit)),
+            )),
         })?;
         let mut graph = Self {
             units: Vec::with_capacity(units.len()),
             by_fingerprint: HashMap::new(),
             edges: HashMap::new(),
+            outputs: HashMap::new(),
         };
-        for ((_, package, hash), (wants, hashes)) in units.into_iter().zip(read) {
+        for ((_, package, hash), ((wants, hashes), outputs)) in units.into_iter().zip(read) {
             let name = format!("{package}-{hash}");
             for fingerprint in hashes {
                 graph.by_fingerprint.insert(fingerprint, name.clone());
+            }
+            if let Some(outputs) = outputs {
+                graph.outputs.insert(hash.clone(), outputs);
             }
             graph.edges.insert(name.clone(), wants);
             graph.units.push((name, package, hash));
         }
         Some(graph)
+    }
+
+    /// The outputs by unit hash a check's demand is judged by: in the
+    /// shared layout, `profile`'s `deps/` ([`outputs_by_hash`]); in the
+    /// per-unit layout, what [`Self::read`] read of each unit's `out/`,
+    /// taken from `graph` (nothing without one).
+    fn take_outputs(
+        graph: Option<&mut Self>,
+        profile: &Path,
+        layout: Layout,
+    ) -> HashMap<String, Vec<PathBuf>> {
+        match layout {
+            Layout::Shared => outputs_by_hash(profile),
+            Layout::PerUnit => graph.map(|graph| std::mem::take(&mut graph.outputs)).unwrap_or_default(),
+        }
     }
 
     /// The units `is_root` takes (by package and hash), with every unit
@@ -3358,7 +3521,7 @@ impl UnitGraph {
 
     /// The unit directories (`<package>-<hash>`) a check build of the donor's
     /// workspace reads, from Cargo's own fingerprints in the profile
-    /// directory of the shared layout: every unit reachable from a workspace
+    /// directory, in either layout: every unit reachable from a workspace
     /// unit Cargo checked (one whose outputs are metadata only, by `deps`)
     /// through the `deps` of each unit's fingerprint. A dependency is named
     /// there by its fingerprint hash, the one the dependency's own hash file
@@ -4111,10 +4274,13 @@ source = "git+https://example.com/gitdep#abc"
                 });
             }
             let reader = scope.spawn(|| {
-                let mut gaps = 0;
+                // What each gap was, for a failure on Windows to tell.
+                let mut gaps = Vec::new();
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    if recorded_cargo_home(&target).is_none() {
-                        gaps += 1;
+                    match read_cargo_home_note(&target) {
+                        Ok(home) if home.is_empty() => gaps.push("empty".to_owned()),
+                        Ok(_) => {}
+                        Err(error) => gaps.push(format!("{:?} {error}", error.kind())),
                     }
                 }
                 gaps
@@ -4123,7 +4289,12 @@ source = "git+https://example.com/gitdep#abc"
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             reader.join().expect("the reader does not panic")
         });
-        assert_eq!(gaps, 0, "a reader saw the note missing or empty {gaps} times");
+        assert!(
+            gaps.is_empty(),
+            "a reader saw the note missing or empty {} times: {:?}",
+            gaps.len(),
+            &gaps[..gaps.len().min(5)]
+        );
         let left: Vec<_> = entries(&target.join(PROFILE));
         assert_eq!(left.len(), 1, "only the record, no staged copy: {left:?}");
     }
@@ -4603,6 +4774,10 @@ source = "git+https://example.com/gitdep#abc"
             &record,
             &format!("build-script-build.kache-real\0{relative}\0{to_profile}\0"),
         );
+        // The launcher and the script it runs, whole.
+        for name in ["build-script-build", "build-script-build.kache-real"] {
+            write(&record.with_file_name(name), "#!/bin/sh\n");
+        }
         record
     }
 
@@ -4680,6 +4855,65 @@ source = "git+https://example.com/gitdep#abc"
             let output = Command::new(seeded_script).invocation_output().unwrap();
             assert!(output.status.success(), "{layout:?}");
             assert_eq!(output.stdout, b"seeded pin\n", "{layout:?}");
+        }
+    }
+
+    /// A power loss in the donor can leave a build script's launch record,
+    /// its launcher or the script it runs empty or zero-filled (kache writes
+    /// them without `fsync`). Copied, the launcher fails the new target's
+    /// build ("Exec format error"); left out, Cargo compiles the script and
+    /// kache installs a whole launcher.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_seed_leaves_out_a_launcher_a_power_loss_tore() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let launcher = format!("build_script_build{exe}");
+        let script = format!("{launcher}.kache-real");
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            for torn in [
+                None,
+                Some((".kache-launch", 0)),
+                Some((".kache-launch", 64)),
+                Some((launcher.as_str(), 0)),
+                Some((launcher.as_str(), 4096)),
+                Some((script.as_str(), 0)),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let donor = donor(dir.path(), "a", layout);
+                let profile = donor.target_dir.join(PROFILE);
+                let script_directory = match layout {
+                    Layout::PerUnit => profile.join("build/dep/0123456789abcdef/out"),
+                    Layout::Shared => profile.join("build/dep-0123456789abcdef"),
+                };
+                std::fs::create_dir_all(&script_directory).unwrap();
+                let script = script_directory.join(&launcher);
+                kache_fs::testutil::write_executable(&script, "#!/bin/sh\necho real\n");
+                crate::build_script::install(&script).unwrap();
+                if let Some((name, zeros)) = torn {
+                    std::fs::write(script_directory.join(name), vec![0; zeros]).unwrap();
+                }
+                let cache = dir.path().join("cache");
+                let hash = blake3::hash(b"rlib").to_hex().to_string();
+                write(
+                    &kache_store::blob_path_in_store_dir(&cache.join("store"), &hash),
+                    "rlib",
+                );
+                let new = checkout(dir.path(), "b");
+                let seeded = seed(&new, VERSION, std::slice::from_ref(&donor), &cache, later());
+                let seeded_script = new
+                    .target_dir
+                    .join(PROFILE)
+                    .join(script.strip_prefix(&profile).unwrap());
+                assert_eq!(
+                    (seeded.units, seeded_script.exists()),
+                    if torn.is_none() {
+                        (1, true)
+                    } else {
+                        (0, false)
+                    },
+                    "{layout:?} {torn:?}"
+                );
+            }
         }
     }
 
@@ -5299,8 +5533,16 @@ source = "git+https://example.com/gitdep#abc"
             let dir = tempfile::tempdir().unwrap();
             let donor = donor(dir.path(), "a", layout);
             let profile = donor.target_dir.join(PROFILE);
+            // Joined a part at a time, as the seeding lists the unit's
+            // files: a stamp's path is compared as a string, and on Windows
+            // `join("build/dep")` keeps the `/`.
             let rlib = match layout {
-                Layout::PerUnit => profile.join("build/dep").join(HASH).join("out/lib.rlib"),
+                Layout::PerUnit => profile
+                    .join("build")
+                    .join("dep")
+                    .join(HASH)
+                    .join("out")
+                    .join("lib.rlib"),
                 Layout::Shared => profile.join("deps").join(format!("libdep-{HASH}.rlib")),
             };
             write(&rlib, "RLIB");
@@ -7371,7 +7613,8 @@ source = "git+https://example.com/gitdep#abc"
         threads: usize,
         until: Instant,
     ) -> Option<std::collections::HashSet<String>> {
-        UnitGraph::read(profile, Layout::Shared, threads, until)?.check_demand(registry, deps)
+        UnitGraph::read(profile, Layout::Shared, UnitReads::AndOutputs, threads, until)?
+            .check_demand(registry, deps)
     }
 
     /// One Cargo unit in a shared-layout profile: its fingerprint directory
@@ -7425,6 +7668,8 @@ source = "git+https://example.com/gitdep#abc"
     /// the shared one, whose `.fingerprint/` an older Cargo may have left
     /// beside it. Read only in the shared layout, a per-unit donor gave a
     /// check every unit it held: a store run's test programs, 30.7 GB.
+    /// Kache's `.kache-unit` side file beside each unit's outputs in `deps/`
+    /// is no output: a checked unit is still one.
     #[test]
     fn a_check_needs_what_the_checked_workspace_units_reach() {
         for layout in [Layout::Shared, Layout::PerUnit] {
@@ -7448,6 +7693,14 @@ source = "git+https://example.com/gitdep#abc"
             if layout == Layout::PerUnit {
                 // An older Cargo's units, which no build of this layout reads.
                 fingerprinted_unit(&profile, "stale", &h(8), 18, &[], &["rmeta"]);
+            }
+            if layout == Layout::Shared {
+                // Kache's side file beside each unit's outputs in `deps/`, as
+                // the wrapper writes one for every unit it compiled.
+                let deps = profile.join("deps");
+                for hash in deps_by_hash(&deps).into_keys() {
+                    write(&deps.join(format!("libunit-{hash}.kache-unit")), "id");
+                }
             }
             let registry: BTreeSet<String> = ["dep", "mac", "mac_dep", "only_test", "stale"]
                 .map(String::from)
@@ -7614,6 +7867,89 @@ source = "git+https://example.com/gitdep#abc"
         assert_eq!((seeded.units, seeded.named), (3, None));
     }
 
+    /// [`fingerprinted_unit`] in Cargo 1.100's per-unit layout: the same
+    /// fingerprint files in `build/<pkg>/<hash>/fingerprint/`, and the
+    /// outputs in the unit's `out/`, beside kache's side file.
+    fn per_unit_fingerprinted(
+        profile: &Path,
+        package: &str,
+        hash: &str,
+        fingerprint: u64,
+        needs: &[u64],
+        outputs: &[&str],
+    ) {
+        let unit = profile.join("build").join(package).join(hash);
+        let dir = unit.join("fingerprint");
+        write(&dir.join(format!("lib-{package}")), &hex_le(fingerprint));
+        let deps: Vec<_> = needs
+            .iter()
+            .map(|need| serde_json::json!([1, "d", false, need]))
+            .collect();
+        write(
+            &dir.join(format!("lib-{package}.json")),
+            &serde_json::json!({"deps": deps}).to_string(),
+        );
+        write(&dir.join("invoked.timestamp"), "");
+        for ext in outputs {
+            write(&unit.join("out").join(format!("lib{package}-{hash}.{ext}")), "x");
+        }
+        write(&unit.join("out").join(format!("lib{package}-{hash}.kache-unit")), "id");
+    }
+
+    /// In the per-unit layout too, a build that names its packages is given
+    /// their units and what they use, and a check what the donor's checked
+    /// workspace units reach; a build that names none is given every unit.
+    #[test]
+    fn per_unit_donors_give_a_named_build_and_a_check_what_they_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = |n: u8| format!("{n:016x}");
+        let donor = empty_donor(dir.path(), "d");
+        let profile = donor.target_dir.join(PROFILE);
+        // `gitdep` built for the test alone, `dep` checked and built, `app`
+        // checked (on the checked `dep`) and built (on both).
+        per_unit_fingerprinted(&profile, "gitdep", &h(1), 11, &[], &["rlib", "rmeta"]);
+        per_unit_fingerprinted(&profile, "dep", &h(2), 12, &[], &["rlib", "rmeta"]);
+        per_unit_fingerprinted(&profile, "dep", &h(4), 14, &[], &["rmeta"]);
+        per_unit_fingerprinted(&profile, "app", &h(3), 13, &[12, 11], &["rlib", "rmeta"]);
+        per_unit_fingerprinted(&profile, "app", &h(5), 15, &[14], &["rmeta"]);
+        assert_eq!(layout(&profile), Some(Layout::PerUnit));
+        let stored = cache_storing(&dir.path().join("cache"), &["x", "id"]);
+        let seed = |name: &str, named: Option<&[&str]>, check: bool| {
+            let target = NewTarget {
+                target_dir: donor.workspace_root.join("target").join(name),
+                workspace_root: donor.workspace_root.clone(),
+                cargo_home: None,
+                named: named.map(|packages| packages.iter().map(|p| p.to_string()).collect()),
+            };
+            let seeded = seed_for_lane(
+                &target,
+                VERSION,
+                std::slice::from_ref(&donor),
+                &stored,
+                &no_recorded_hashes,
+                &reach::Reached::every(),
+                SeedDeadline::fixed(later()),
+                check,
+                WorkspaceUnits::Checked,
+            );
+            let build = target.target_dir.join(PROFILE).join("build");
+            let held: Vec<bool> = [("gitdep", 1), ("dep", 2), ("app", 3), ("dep", 4), ("app", 5)]
+                .iter()
+                .map(|&(package, n)| build.join(package).join(h(n)).join("fingerprint").is_dir())
+                .collect();
+            (seeded, held)
+        };
+        let (seeded, held) = seed("named", Some(&["dep"]), false);
+        assert_eq!(held, [false, true, false, true, false], "{seeded:?}");
+        let named = seeded.named.expect("a named build reads the donor's graph");
+        assert_eq!((seeded.units, named.used, named.held), (2, 2, 5));
+        let (seeded, held) = seed("clippy", None, true);
+        assert_eq!(held, [false, false, false, true, true], "{seeded:?}");
+        let (seeded, held) = seed("unnamed", None, false);
+        assert_eq!(held, [true; 5]);
+        assert_eq!((seeded.units, seeded.named), (5, None));
+    }
+
     /// A seeding whose deadline passed before the copy began still copies
     /// what it can before its limit, and none past the limit.
     #[test]
@@ -7666,9 +8002,18 @@ source = "git+https://example.com/gitdep#abc"
 
     /// A check build goes to the donor whose check gives it the most units,
     /// not the one holding the most: a target that also built tests holds
-    /// more units, most of which a check never reads.
+    /// more units, most of which a check never reads. In either layout.
     #[test]
     fn a_check_build_takes_the_donor_whose_check_gives_the_most() {
+        type Write = fn(&Path, &str, &str, u64, &[u64], &[&str]);
+        for fingerprinted_unit in [fingerprinted_unit as Write, per_unit_fingerprinted] {
+            a_check_build_takes_the_donor_whose_check_gives_the_most_in(fingerprinted_unit);
+        }
+    }
+
+    fn a_check_build_takes_the_donor_whose_check_gives_the_most_in(
+        fingerprinted_unit: fn(&Path, &str, &str, u64, &[u64], &[&str]),
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let h = |n: u8| format!("{n:016x}");
         // Used last: `dep` and `gitdep` built for a test, `dep` checked, and
@@ -7687,7 +8032,8 @@ source = "git+https://example.com/gitdep#abc"
         fingerprinted_unit(&profile, "gitdep", &h(6), 16, &[], &["rmeta"]);
         fingerprinted_unit(&profile, "app", &h(7), 17, &[13, 16], &["rmeta"]);
         let donors = [tests.clone(), checks.clone()];
-        let stored = cache_storing(&dir.path().join("cache"), &["x"]);
+        // "id": the per-unit layout's `.kache-unit` side files.
+        let stored = cache_storing(&dir.path().join("cache"), &["x", "id"]);
         let check = checkout(dir.path(), "check");
         assert_eq!(
             seed_for_lane(

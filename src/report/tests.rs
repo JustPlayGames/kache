@@ -571,6 +571,9 @@ fn test_event(
         restore_copy_permission_bytes: 0,
         restore_copy_exclusive_bytes: 0,
         restore_copy_other_bytes: 0,
+        restore_copy_writable_bytes: 0,
+        restore_copy_executable_bytes: 0,
+        restore_copy_exclusive_executable_bytes: 0,
         passthrough_reason: String::new(),
         skip_reason: String::new(),
         store_error: String::new(),
@@ -717,6 +720,8 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -2594,6 +2599,8 @@ fn test_missing_transfer_data() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -2731,6 +2738,8 @@ fn test_suggestion_high_miss_share() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -2867,6 +2876,8 @@ fn test_suggestion_high_hit_overhead() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -3004,6 +3015,8 @@ fn test_suggestion_network_download_failures_and_fanout() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -3146,6 +3159,8 @@ fn test_suggestion_network_latency_thresholds() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -3691,6 +3706,8 @@ fn test_empty_report() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -4209,6 +4226,8 @@ fn report_counts_each_download_transfer_format() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -5513,6 +5532,18 @@ fn adaptive_reasons_have_plain_words() {
         "edit rebuild: rustc rebuilt a crate still being edited incrementally (adaptive active)"
     );
     assert_eq!(uncached_reason_words("linker"), "linker");
+    // A kept-lane reason keeps what put the crate on the lane: views group
+    // rows by reason, and without it every row read alike.
+    assert!(is_edit_rebuild("incremental kept: builds on platform_core"));
+    assert_eq!(
+        uncached_reason_words("incremental kept: builds on platform_core"),
+        "edit rebuild: rustc rebuilt a crate from its kept incremental state \
+         (incremental kept: builds on platform_core)"
+    );
+    assert_eq!(
+        uncached_reason_words("incremental kept"),
+        "edit rebuild: rustc rebuilt a crate from its kept incremental state (incremental kept)"
+    );
     assert_eq!(
         uncached_reason_words("inputs-changed"),
         "inputs changed, so this compile was not stored"

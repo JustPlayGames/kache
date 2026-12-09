@@ -91,6 +91,10 @@ pub const DISK_SHARE_FLOOR: u64 = 10 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_CAP: u64 = 100 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_FALLBACK: u64 = 50 * 1024 * 1024 * 1024;
 
+/// Largest share of a volume `KACHE_MAX_SHARE` / `[cache] local_max_share`
+/// accepts, in percent. The rest stays for the builds the cache serves.
+pub const DISK_SHARE_MAX_PERCENT: u64 = 90;
+
 /// Remote resilience (kunobi-ninja/kache#327, #564). The daemon-side operation
 /// deadline matches `DEFAULT_PREFETCH_DEADLINE_SECS`: generous enough that no
 /// legitimate background transfer changes behavior while still bounding a
@@ -214,6 +218,12 @@ pub struct Config {
     /// so ingest and restore stay on that volume.
     pub volume_stores: Vec<VolumeStore>,
     pub max_size: u64,
+    /// Explicit `KACHE_MAX_SHARE` / `[cache] local_max_share`: the percent of
+    /// its volume a store may use when no explicit size is set. `None` is
+    /// the default [`DISK_SHARE_PERCENT`], clamped to
+    /// [`DISK_SHARE_FLOOR`]..=[`DISK_SHARE_CAP`]; an explicit share keeps
+    /// the floor but not the cap.
+    pub max_share: Option<u64>,
     /// Per-entry remote download/extraction and debug-bundle unpack budget.
     /// `cache.restore_max_size` / `KACHE_RESTORE_MAX_SIZE`, default 8 GiB.
     pub restore_max_size: u64,
@@ -788,6 +798,12 @@ pub struct Config {
     /// default, disables it. Set via `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES`
     /// or `[cache] auto_clean_superseded_executables`.
     pub auto_clean_superseded_executables: u64,
+    /// Let the daemon remove, from a workspace's own target directory, the
+    /// build units of package versions its `Cargo.lock` no longer lists and
+    /// every unit built on them, once a build has run against that lockfile.
+    /// On by default. Set via `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` or
+    /// `[cache] auto_clean_outdated_units = false` to disable.
+    pub auto_clean_outdated_units: bool,
     /// Copy another checkout's registry build units into a target directory
     /// Cargo has not built yet, before Cargo checks freshness. Off by
     /// default on Linux and macOS: a long-lived donor keeps units an older
@@ -1159,6 +1175,9 @@ pub struct CacheFileConfig {
     pub readonly_store: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub local_max_size: Option<String>,
+    /// See [`Config::max_share`]: `10`, or `"10%"`.
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub local_max_share: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub restore_max_size: Option<String>,
     pub remote: Option<RemoteFileConfig>,
@@ -1234,6 +1253,8 @@ pub struct CacheFileConfig {
     pub auto_clean_adaptive_idle_hours: Option<u64>,
     /// See [`Config::auto_clean_superseded_executables`].
     pub auto_clean_superseded_executables: Option<u64>,
+    /// See [`Config::auto_clean_outdated_units`].
+    pub auto_clean_outdated_units: Option<bool>,
     /// See [`Config::seed_new_targets`].
     pub seed_new_targets: Option<bool>,
     /// See [`Config::build_script_hermetic`].
@@ -1647,6 +1668,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_RUNTIME_DIR",
     "KACHE_READONLY_STORE",
     "KACHE_MAX_SIZE",
+    "KACHE_MAX_SHARE",
     "KACHE_RESTORE_MAX_SIZE",
     "KACHE_CACHE_EXECUTABLES",
     "KACHE_REMOTE_UPLOAD_PROGRAMS",
@@ -1725,6 +1747,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_INPUT_PREDICTION_COMPRESSION",
     "KACHE_AUTO_CLEAN_ADAPTIVE_IDLE_HOURS",
     "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
+    "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
     "KACHE_SEED_NEW_TARGETS",
     "KACHE_SEED_POOL_MAX_SIZE",
     "KACHE_BUILD_SCRIPT_HERMETIC",
@@ -1756,6 +1779,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_RUNTIME_DIR", "cache.runtime_dir"),
     ("KACHE_READONLY_STORE", "cache.readonly_store"),
     ("KACHE_MAX_SIZE", "cache.local_max_size"),
+    ("KACHE_MAX_SHARE", "cache.local_max_share"),
     ("KACHE_RESTORE_MAX_SIZE", "cache.restore_max_size"),
     ("KACHE_CACHE_EXECUTABLES", "cache.cache_executables"),
     ("KACHE_REMOTE_UPLOAD_PROGRAMS", "cache.remote_upload_programs"),
@@ -1928,6 +1952,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
         "cache.auto_clean_superseded_executables",
     ),
+    (
+        "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
+        "cache.auto_clean_outdated_units",
+    ),
     ("KACHE_SEED_NEW_TARGETS", "cache.seed_new_targets"),
     ("KACHE_BUILD_SCRIPT_HERMETIC", "cache.build_script_hermetic"),
     ("KACHE_BUILD_SCRIPT_IMAGE", "cache.build_script_image"),
@@ -2041,6 +2069,27 @@ impl Config {
         Ok((config, provenance))
     }
 
+    fn configured_cache_dir_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+        ignore_env: bool,
+    ) -> Result<PathBuf> {
+        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
+            .map(|s| shellexpand_for(invocation, &s))
+            .or_else(|_| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_store.as_ref())
+                    .map(|s| shellexpand_for(invocation, s))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| default_cache_dir_for(invocation));
+
+        resolve_invocation_path(invocation, &cache_dir)
+    }
+
     fn load_resolved_for(
         invocation: &InvocationEnv,
         file_config: Result<FileConfig>,
@@ -2057,20 +2106,7 @@ impl Config {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
-            .map(|s| shellexpand_for(invocation, &s))
-            .or_else(|_| {
-                file_config
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.cache.as_ref())
-                    .and_then(|c| c.local_store.as_ref())
-                    .map(|s| shellexpand_for(invocation, s))
-                    .ok_or(())
-            })
-            .unwrap_or_else(|_| default_cache_dir_for(invocation));
-
-        let cache_dir = resolve_invocation_path(invocation, &cache_dir)?;
+        let cache_dir = Self::configured_cache_dir_for(invocation, &file_config, ignore_env)?;
 
         let readonly_store = env_or_ignored_for(invocation, "KACHE_READONLY_STORE", ignore_env)
             .ok()
@@ -2142,8 +2178,20 @@ impl Config {
                     .and_then(|c| c.local_max_size.as_ref())
                     .and_then(|s| parse_local_max_size(s, "[cache] local_max_size"))
             });
-        let max_size = explicit_max_size
-            .unwrap_or_else(|| disk_share_budget(kache_fs::volume::probe(&cache_dir).total_bytes));
+        let max_share = env_or_ignored_for(invocation, "KACHE_MAX_SHARE", ignore_env)
+            .ok()
+            .and_then(|s| parse_max_share(&s, "KACHE_MAX_SHARE"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_max_share.as_ref())
+                    .and_then(|s| parse_max_share(s, "[cache] local_max_share"))
+            });
+        let max_size = explicit_max_size.unwrap_or_else(|| {
+            disk_share_budget_with(kache_fs::volume::probe(&cache_dir).total_bytes, max_share)
+        });
 
         let restore_max_size = env_or_ignored_for(invocation, "KACHE_RESTORE_MAX_SIZE", ignore_env)
             .ok()
@@ -2890,6 +2938,8 @@ impl Config {
             Self::auto_clean_adaptive_idle_hours_for(invocation, &file_config);
         let auto_clean_superseded_executables =
             Self::auto_clean_superseded_executables_for(invocation, &file_config);
+        let auto_clean_outdated_units =
+            Self::auto_clean_outdated_units_enabled_for(invocation, &file_config);
         let seed_new_targets = Self::seed_new_targets_enabled_for(invocation, &file_config);
         let build_script_image =
             env_or_ignored_for(invocation, "KACHE_BUILD_SCRIPT_IMAGE", ignore_env)
@@ -3072,6 +3122,8 @@ impl Config {
             input_prediction_compression,
             auto_clean_adaptive_idle_hours,
             auto_clean_superseded_executables,
+            auto_clean_outdated_units,
+            max_share,
             seed_new_targets,
             build_script_hermetic,
             build_script_image,
@@ -4258,6 +4310,26 @@ impl Config {
         .unwrap_or(0)
     }
 
+    /// Outdated-unit cleanup, on by default.
+    /// `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` (env wins), else `[cache]
+    /// auto_clean_outdated_units`, else on.
+    fn auto_clean_outdated_units_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_AUTO_CLEAN_OUTDATED_UNITS", ignore_env)
+        {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.auto_clean_outdated_units)
+            .unwrap_or(true)
+    }
+
     /// Memory-pressure admission, on by default.
     /// `KACHE_SCHEDULER_MEMORY_PRESSURE=0`/`=false` (env wins), else
     /// `[cache] scheduler_memory_pressure`, else on.
@@ -4590,9 +4662,9 @@ impl Config {
     ) -> Config {
         let mut swept = self.clone();
         swept.cache_dir = shard.store.clone();
-        swept.max_size = shard
-            .max_size
-            .unwrap_or_else(|| disk_share_budget(filesystem_bytes(&shard.store)));
+        swept.max_size = shard.max_size.unwrap_or_else(|| {
+            disk_share_budget_with(filesystem_bytes(&shard.store), self.max_share)
+        });
         swept
     }
 
@@ -5089,28 +5161,28 @@ pub fn default_cache_executables() -> bool {
     cfg!(target_os = "linux") || cfg!(target_os = "macos") || cfg!(target_os = "windows")
 }
 
-/// Where probe memos (CRT placements, build-script tree digests) live: under
-/// the cache directory the environment selects, else the default one. Callers
-/// without a loaded configuration use this; the configured `cache_dir` wins
-/// where one is at hand.
+/// Where probe memos live for this process's effective configuration.
 pub fn probe_memo_dir() -> PathBuf {
     let invocation = InvocationEnv::capture();
     probe_memo_dir_for(&invocation).unwrap_or_else(|_| {
-        invocation
-            .var_os("KACHE_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_cache_dir_for(&invocation))
+        let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+        isolate_cache_dir_for_trust_domain(default_cache_dir_for(&invocation), domain.as_deref())
             .join("probes")
     })
 }
 
-/// Probe memos belong to the invoking client's store selection.
+/// Probe memos follow the configured writable store, including its trust domain.
 pub fn probe_memo_dir_for(invocation: &InvocationEnv) -> Result<PathBuf> {
-    let base = invocation
-        .var_os("KACHE_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_cache_dir_for(invocation));
-    Ok(resolve_invocation_path(invocation, &base)?.join("probes"))
+    invocation
+        .derived_path(Path::new(""), "probe-memo-dir", || {
+            let file_config = Config::load_file_config_for(invocation);
+            let ignore_env = Config::ignore_env_enabled(&file_config);
+            let cache_dir =
+                Config::configured_cache_dir_for(invocation, &file_config, ignore_env).ok()?;
+            let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+            Some(isolate_cache_dir_for_trust_domain(cache_dir, domain.as_deref()).join("probes"))
+        })
+        .context("resolving the configured probe memo directory")
 }
 
 pub fn default_cache_dir() -> PathBuf {
@@ -6180,13 +6252,44 @@ pub fn parse_size(s: &str) -> Option<u64> {
 /// Pure so tests pin floor / cap / rounding without touching a real disk.
 /// `None` or `0` (probe failed) uses [`DISK_SHARE_FALLBACK`].
 pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
+    disk_share_budget_with(filesystem_bytes, None)
+}
+
+/// [`disk_share_budget`] for an explicit `share` in percent: the share of
+/// the volume, rounded to the nearest GiB and floored at
+/// [`DISK_SHARE_FLOOR`], with no cap. `None` is the default share and cap.
+pub fn disk_share_budget_with(filesystem_bytes: Option<u64>, share: Option<u64>) -> u64 {
     let Some(total) = filesystem_bytes.filter(|&n| n > 0) else {
         return DISK_SHARE_FALLBACK;
     };
-    let raw = total.saturating_mul(DISK_SHARE_PERCENT) / 100;
+    let percent = share.unwrap_or(DISK_SHARE_PERCENT);
+    let raw = u64::try_from(u128::from(total) * u128::from(percent) / 100).unwrap_or(u64::MAX);
     const GIB: u64 = 1024 * 1024 * 1024;
     let rounded = raw.saturating_add(GIB / 2) / GIB * GIB;
-    rounded.clamp(DISK_SHARE_FLOOR, DISK_SHARE_CAP)
+    let cap = if share.is_some() {
+        u64::MAX
+    } else {
+        DISK_SHARE_CAP
+    };
+    rounded.clamp(DISK_SHARE_FLOOR, cap)
+}
+
+/// Parse a store share: a whole percent from 1 to [`DISK_SHARE_MAX_PERCENT`],
+/// with or without `%`. Anything else is ignored with a warning, and the
+/// next source or the default applies.
+fn parse_max_share(value: &str, source: &str) -> Option<u64> {
+    let digits = value.trim();
+    let digits = digits.strip_suffix('%').unwrap_or(digits).trim();
+    match digits.parse::<u64>() {
+        Ok(percent) if (1..=DISK_SHARE_MAX_PERCENT).contains(&percent) => Some(percent),
+        _ => {
+            tracing::warn!(
+                "ignoring {source}={value:?}: expected a whole percent from 1 to \
+                 {DISK_SHARE_MAX_PERCENT}, such as `10` or `\"10%\"`"
+            );
+            None
+        }
+    }
 }
 
 /// Phrase the effective store limit for stats / gc / doctor.
@@ -6195,12 +6298,26 @@ pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
 /// so. An explicit env/TOML value that happens to equal that number is labelled
 /// the same way; that collision is rare and still names a real bound.
 pub fn describe_max_size(max_size: u64, filesystem_bytes: Option<u64>) -> String {
-    let derived = disk_share_budget(filesystem_bytes);
+    describe_max_size_with(max_size, filesystem_bytes, None)
+}
+
+/// [`describe_max_size`] for a store whose share is `share`; see
+/// [`disk_share_budget_with`].
+pub fn describe_max_size_with(
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
+    let derived = disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return ByteSize(max_size).to_string();
     }
     match filesystem_bytes.filter(|&n| n > 0) {
-        Some(total) => format!("{} ({})", ByteSize(max_size), disk_share_note(total)),
+        Some(total) => format!(
+            "{} ({})",
+            ByteSize(max_size),
+            disk_share_note_with(total, share)
+        ),
         None => format!("{} (default; disk size unknown)", ByteSize(max_size)),
     }
 }
@@ -6214,6 +6331,20 @@ pub fn disk_share_note(total: u64) -> String {
         ByteSize(DISK_SHARE_FLOOR),
         ByteSize(DISK_SHARE_CAP)
     )
+}
+
+/// How the disk-share budget was derived for a volume of `total` bytes:
+/// `5% of 1.8 TiB, floor 5.0 GiB, cap 100.0 GiB` for the default share,
+/// `10% of 3.6 TiB, floor 5.0 GiB` for an explicit one, which has no cap.
+pub fn disk_share_note_with(total: u64, share: Option<u64>) -> String {
+    match share {
+        None => disk_share_note(total),
+        Some(percent) => format!(
+            "{percent}% of {}, floor {}",
+            ByteSize(total),
+            ByteSize(DISK_SHARE_FLOOR)
+        ),
+    }
 }
 
 /// Parse an index policy, warning when it is set but unknown.
@@ -6550,6 +6681,38 @@ pull_request_prefix = "pr/42"
         );
         // Loading another request cannot overwrite the original snapshot.
         assert_eq!(Config::load_for(&one).unwrap().key_salt, a.key_salt);
+    }
+
+    #[test]
+    fn probe_memos_follow_the_writable_store_and_trust_domain() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("kache.toml"),
+            "[cache]\nlocal_store = 'local'\nreadonly_store = 'base'\nignore_env = true\n",
+        )
+        .unwrap();
+        let invocation = snapshot(
+            root.path(),
+            &[
+                ("KACHE_CONFIG", "kache.toml"),
+                ("KACHE_HOST_CONFIG", ""),
+                ("KACHE_CACHE_DIR", "ignored"),
+                ("KACHE_TRUST_DOMAIN", "trusted"),
+            ],
+        );
+        let expected = root.path().join("local/trusted/probes");
+        assert_eq!(probe_memo_dir_for(&invocation).unwrap(), expected);
+        assert_eq!(
+            Config::load_for(&invocation)
+                .unwrap()
+                .cache_dir
+                .join("probes"),
+            expected,
+        );
+        assert!(
+            !expected.exists(),
+            "resolving the path must not create memos"
+        );
     }
 
     #[test]

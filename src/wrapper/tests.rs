@@ -85,6 +85,17 @@ fn build_script_store_inputs_are_frozen_before_another_install_replaces_them() {
         prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), false)
             .unwrap();
     assert_eq!(ordinary.files[0].0, executable);
+    // A client temporary directory that is gone freezes the script beside
+    // its compiled output.
+    kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
+    let gone = dir.path().join("removed-client-temp");
+    let beside =
+        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], &gone, true).unwrap();
+    assert_eq!(beside.files[0].0.parent(), Some(unit.as_path()));
+    assert_eq!(
+        std::fs::read(&beside.files[0].0).unwrap(),
+        b"#!/bin/sh\necho real\n"
+    );
 }
 
 /// The rule that keeps a prediction from ever being an authority.
@@ -849,7 +860,7 @@ fn volume_route_path_cc_uses_output_parent() {
         optimization: None,
         debug_level: None,
         std: None,
-        pic: false,
+        pic: None,
         depinfo: None,
         language_override: None,
         family: crate::compiler::cc::ToolFamily::Gnu,
@@ -1321,7 +1332,10 @@ fn auto_gc_leaves_bytes_target_directories_hold_out_of_the_trigger() {
     assert!(store.contains("retained-1") && store.contains("retained-2"));
     let record = read_auto_gc_backoff(&cfg.cache_dir).expect("held bytes recorded");
     assert_eq!((record.held, record.size_after), (8192, 8192));
-    assert_eq!(record.interval_secs, 0, "nothing to back off from");
+    // The sweep freed nothing while the store stays over the trigger, so it
+    // backs off too (tasty.119): a held figure alone let builds that link
+    // more held blobs start back-to-back sweeps that free nothing.
+    assert_eq!(record.interval_secs, 600, "a sweep that freed nothing backs off");
 
     expire_auto_gc_stamp(&cfg);
     assert!(!auto_gc_wanted(&cfg, &store));
@@ -2596,7 +2610,7 @@ fn restore_failure_reasons_flatten_archive_text() {
         &[],
         &*platform::current(),
         "rustc restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap_err();
@@ -4343,6 +4357,29 @@ fn rustc_store_staging_round_trips_depinfo_without_mutating_outputs() {
     assert_eq!(prepared.files[1].0, rlib);
     assert_eq!(std::fs::read(&prepared.files[1].0).unwrap(), b"rlib bytes");
 
+    // A client temporary directory that is gone stages beside the
+    // compiler's own dep-info instead of leaving the compile unstored.
+    let gone = producing_working_dir.join("removed-client-temp");
+    let beside = prepare_rustc_store_files_for(
+        &outputs,
+        Some(&producing_target),
+        &producing_working_dir,
+        Some(&producing_workspace),
+        &[],
+        &gone,
+        false,
+    )
+    .unwrap();
+    assert_eq!(beside.files[0].0.parent(), depfile.parent());
+    assert_eq!(
+        std::fs::read_to_string(&beside.files[0].0).unwrap(),
+        std::fs::read_to_string(&prepared.files[0].0).unwrap()
+    );
+    let staged_beside = beside.files[0].0.clone();
+    drop(beside);
+    assert!(!staged_beside.exists(), "the staging file goes with the store");
+    assert!(!gone.exists(), "the client's folder is not made again");
+
     let stored = std::fs::read_to_string(&prepared.files[0].0).unwrap();
     assert!(stored.contains("__kache_root__/release/deps/libfoo-abc.rlib"));
     assert!(stored.contains("__kache_cwd__/src/lib.rs"));
@@ -5652,7 +5689,7 @@ fn materialize_cached_artifact_reports_missing_blob_as_cache_miss() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap_err()
@@ -5698,7 +5735,7 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -5719,6 +5756,99 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         std::fs::read_to_string(store.blob_path(hash)).unwrap(),
         stored,
         "content transforms must not mutate the store blob"
+    );
+}
+
+#[test]
+fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let stored = b"foo: old\xff.rs\n";
+    let hash = blake3::hash(stored).to_hex().to_string();
+    create_blob(&store, &hash, stored);
+    let target = dir.path().join("foo.d");
+    let host = platform::current();
+    let restore = |extra_inputs| {
+        materialize_cached_artifact(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &cached_file("foo.d", &hash),
+            &target,
+            ArtifactKind::DepInfo,
+            None,
+            false,
+            dir.path(),
+            dir.path(),
+            None,
+            &[],
+            &*host,
+            "test restore",
+            RustDepInfo::Unvalidated(extra_inputs),
+            false,
+        )
+    };
+
+    let project = dir.path().join("project");
+    let source = project.join("src/lib.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='foo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("kache.toml"), "extra_inputs = []\n").unwrap();
+    std::fs::write(&source, "pub fn f() {}\n").unwrap();
+    let snapshot = crate::extra_inputs::ExtraInputsSnapshot::resolve(
+        Some(&source),
+        "foo",
+        true,
+        &FileHasher::new(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let error = restore(Some(&snapshot)).expect_err("extra inputs need readable dep-info");
+    assert!(format!("{error:#}").contains("dep-info is not valid UTF-8"));
+    assert!(!target.exists());
+    let restored = restore(None).unwrap();
+    assert!(matches!(restored, RestoredBytes::ExactBlobCopy(_)));
+    assert_eq!(std::fs::read(&target).unwrap(), stored);
+}
+
+#[test]
+fn materialize_cached_artifact_writes_the_validated_dep_info_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let hash = blake3::hash(b"foo: donor.rs\n").to_hex().to_string();
+    create_blob(&store, &hash, b"foo: donor.rs\n");
+    let target = dir.path().join("foo.d");
+
+    let restored = materialize_cached_artifact(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &cached_file("foo.d", &hash),
+        &target,
+        ArtifactKind::DepInfo,
+        None,
+        false,
+        dir.path(),
+        dir.path(),
+        None,
+        &[],
+        &*platform::current(),
+        "test restore",
+        RustDepInfo::Validated(Some(b"foo: consumer.rs\n".to_vec())),
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(restored, RestoredBytes::Rewritten);
+    assert_eq!(std::fs::read(&target).unwrap(), b"foo: consumer.rs\n");
+    assert_eq!(
+        std::fs::read(store.blob_path(&hash)).unwrap(),
+        b"foo: donor.rs\n"
     );
 }
 
@@ -5765,7 +5895,7 @@ fn materialize_cached_artifact_restores_executable_bit_recorded_at_insert() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -5809,7 +5939,7 @@ fn materialize_cached_artifact_leaves_non_executable_artifacts_unexecutable() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -5964,7 +6094,7 @@ fn materialize_shared_loadable_restores_a_loadable_file_and_leaves_the_blob() {
         &[],
         &crate::compiler::platform::LinuxPlatform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -6470,7 +6600,7 @@ fn materialize_reports_a_plain_library_restore_as_an_exact_blob_copy() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -6510,7 +6640,7 @@ fn materialize_reports_a_rewritten_depinfo_restore_as_not_exact() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -6548,7 +6678,7 @@ fn materialize_reports_an_untouched_external_action_as_an_exact_blob_copy() {
         &[],
         &platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -6592,7 +6722,7 @@ fn seeding_does_not_attach_the_blobs_digest_to_a_file_overwritten_since_restore(
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap() else {
@@ -6673,7 +6803,7 @@ fn materialize_reports_a_mutating_external_action_as_not_exact() {
         &[],
         &RewritingPlatform(dir.path().join("verified")),
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -6712,7 +6842,7 @@ fn restore_loadable(
         &[],
         platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap()
@@ -7100,7 +7230,7 @@ fn materialize_cached_artifact_unpacks_debug_bundle_beside_binary() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
         false,
     )
     .unwrap();
@@ -14047,7 +14177,7 @@ fn a_read_only_store_restores_by_copy() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
             false,
         )
         .unwrap();
@@ -14131,7 +14261,7 @@ fn readonly_restore_keeps_executable_and_transformed_file_modes() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
             false,
         )
         .unwrap();
@@ -15670,7 +15800,7 @@ fn restore_paths_honor_configured_debug_bundle_budget() {
             &[],
             &*host,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
             false,
         );
         if cap == 63 {

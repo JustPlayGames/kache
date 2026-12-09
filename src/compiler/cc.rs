@@ -245,8 +245,11 @@ pub struct CcArgs {
     /// Language standard from `-std=c11` / `-std=c++17` etc.
     /// Stored without the `-std=` prefix.
     pub std: Option<String>,
-    /// Position-independent code (`-fPIC` / `-fpic`).
-    pub pic: bool,
+    /// Position-independent code: the last of `-fPIC` / `-fpic` / `-fPIE` /
+    /// `-fpie`, as spelled. Each emits different code (`-fpic` uses a small
+    /// GOT on aarch64, ppc and sparc; PIE assumes the main executable), so
+    /// the spelling is keyed, not a yes/no.
+    pub pic: Option<&'static str>,
     /// Dependency-info generation flags. `None` = no dep-info.
     pub depinfo: Option<DepInfoSpec>,
     /// Language override from `-x c` / `-x c++` / `-x objective-c`.
@@ -297,7 +300,7 @@ enum CcArgValueForm {
 enum CcArgAction {
     SetMode(CompileMode),
     SetOutput,
-    SetPic,
+    SetPic(&'static str),
     SetDebugLevel(u8),
     SetOptimization(OptLevel),
     SetStd,
@@ -402,7 +405,7 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fPIC"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fPIC"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
         dialect: None,
@@ -410,9 +413,25 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fpic"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fpic"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fPIE"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fpie"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fpie"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     CcArgSpec {
@@ -695,7 +714,7 @@ impl CcArgs {
             optimization: None,
             debug_level: None,
             std: None,
-            pic: false,
+            pic: None,
             depinfo: None,
             language_override: None,
             family,
@@ -1353,7 +1372,7 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
                 parsed.output = Some(PathBuf::from(value));
             }
         }
-        CcArgAction::SetPic => parsed.pic = true,
+        CcArgAction::SetPic(flag) => parsed.pic = Some(flag),
         CcArgAction::SetDebugLevel(level) => parsed.debug_level = Some(level),
         CcArgAction::SetOptimization(level) => parsed.optimization = Some(level),
         CcArgAction::SetStd => {
@@ -1582,8 +1601,8 @@ fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
 /// this the hash would change every second → ~0% hit rate; gcc, clang,
 /// and clang-cl all honor it). The expansion includes every `#include`d
 /// header transitively, so any header change invalidates the key
-/// automatically — no separate dependency tracking needed. Bails (→
-/// passthrough) if the preprocessor yields empty stdout.
+/// automatically. Empty GNU output requires a confirmed empty output file
+/// and a captured read set before it can be used for a key.
 const CC_PREPROCESS_MEMO_TARGET: &str = "__kache_preprocess_memo";
 
 fn add_preprocess_dep_capture(
@@ -2319,13 +2338,7 @@ fn preprocess_hash(
                 .map_or_else(|| "by signal".to_string(), |c| c.to_string())
         );
     }
-    if output.stdout.is_empty() {
-        // Zero preprocessor output: a mis-detected family ran the wrong
-        // preprocess flags (gnu `-E -P` under clang-cl writes to a file),
-        // or a degenerate empty TU. Either way refuse rather than hash
-        // nothing → passthrough.
-        anyhow::bail!("cc -E key probe produced no output");
-    }
+    let empty_expansion = output.stdout.is_empty();
     if let Some(construct) = cc_assembler_hidden_input(&output.stdout) {
         // Refuse before the memo can record this TU: a memo hit skips the
         // probe, and the file the assembler reads is in no fingerprint.
@@ -2369,11 +2382,43 @@ fn preprocess_hash(
             }
         }
     });
+    // Wrong driver flags can yield successful, empty stdout while writing
+    // a nonempty expansion elsewhere. Confirm GNU output in a file we own.
+    // Keep the read set so source and header changes still affect the key.
+    if empty_expansion
+        && (fingerprints.is_none()
+            || parsed.family.dialect() != Dialect::Gnu
+            || !confirms_empty_gnu_expansion(parsed, prefix_maps, run)?)
+    {
+        anyhow::bail!("cc -E key probe produced no output");
+    }
     Ok(PreprocessHash {
         hash,
         fingerprints,
         path_bound,
     })
+}
+
+fn confirms_empty_gnu_expansion(
+    parsed: &CcArgs,
+    prefix_maps: &[CcPrefixMap],
+    run: impl FnOnce(&[String]) -> Result<std::process::Output>,
+) -> Result<bool> {
+    let temp = tempfile::Builder::new()
+        .prefix("kache-cc-empty-")
+        .tempdir_in(parsed.invocation_env.temp_dir())
+        .context("staging an empty cc preprocessor output")?;
+    let path = temp.path().join("expansion.i");
+    let output_path = path
+        .to_str()
+        .context("cc preprocessor output path is not UTF-8")?;
+    let args = compose_cc_args(
+        &key_preprocess_args(parsed, prefix_maps),
+        vec!["-o".to_string(), output_path.to_string()],
+    );
+    let output = run(&args)?;
+    Ok(output.status.success()
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0))
 }
 
 /// Whether a positional argument looks like a C-family source file
@@ -2454,6 +2499,18 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         matcher: Matcher::Exact("-fpic"),
         class: FlagClass::ModeledInKey,
         source: "PR #94",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fpie"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     FlagSpec {
@@ -9458,13 +9515,15 @@ impl CcCompiler {
             );
         }
         hasher.update(b"pic:");
-        hasher.update(&[parsed.pic as u8]);
+        // Preserve the existing key for commands without an explicit PIC/PIE
+        // flag. The old nonzero byte grouped -fPIC and -fpic together.
+        hasher.update(parsed.pic.map_or(b"\0".as_slice(), str::as_bytes));
         hasher.update(b"\n");
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] pic={}",
             trace_name,
-            parsed.pic
+            parsed.pic.unwrap_or("false")
         );
 
         // Built-in raw-keyed flags have object effects the resolved compiler

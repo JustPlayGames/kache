@@ -94,6 +94,30 @@ impl Env {
         kache(&self.home, &self.cache)
     }
 
+    /// [`Env::cmd`] for a `kache init` whose Rust toolchain is beside the
+    /// point. Init ends by running `cargo --version` and `rustdoc --version`
+    /// and fails when one takes 2 s, which the real rustup proxies do on a
+    /// loaded machine. Here both are stand-ins that answer at once.
+    #[cfg(unix)]
+    fn init_cmd(&self) -> Command {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = self.home.join("rust tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let mut command = self.cmd();
+        for (name, key) in [
+            ("cargo", "KACHE_REAL_CARGO"),
+            ("rustdoc", "KACHE_REAL_RUSTDOC"),
+        ] {
+            let tool = tools.join(name);
+            if !tool.exists() {
+                std::fs::write(&tool, format!("#!/bin/sh\necho '{name} 1.99.0'\n")).unwrap();
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            command.env(key, tool);
+        }
+        command
+    }
+
     /// The Cargo home `wrapper_cargo`'s builds run under: the test's own
     /// `CARGO_HOME`, else `HOME`'s. A probe that seeds from such a build
     /// names it too: kache passes over a donor built under another home.
@@ -1141,7 +1165,7 @@ fn init_installs_and_updates_shell_completions() {
         let e = env();
         let script = e.home.join(relative_script);
         let run = |check| {
-            let mut command = e.cmd();
+            let mut command = e.init_cmd();
             command
                 .args(["init", "--yes", "--no-service", "--json"])
                 .env("SHELL", format!("/bin/{shell}"));
@@ -1261,7 +1285,7 @@ fn init_completions_follow_custom_shell_and_data_directories() {
         let config = e.home.join("custom ' config");
         let dots = e.home.join("dotfiles");
         let output = e
-            .cmd()
+            .init_cmd()
             .args(["init", "--yes", "--no-service", "--json"])
             .env("SHELL", format!("/bin/{shell}"))
             .env("ZDOTDIR", &dots)
@@ -1308,7 +1332,7 @@ fn init_completions_follow_custom_shell_and_data_directories() {
 fn init_reports_completion_activation_even_when_compiler_shims_are_active() {
     let e = env();
     let original_path = std::env::var_os("PATH").unwrap();
-    e.cmd()
+    e.init_cmd()
         .args(["init", "--yes", "--no-service"])
         .env("PATH", &original_path)
         .assert()
@@ -1320,7 +1344,7 @@ fn init_reports_completion_activation_even_when_compiler_shims_are_active() {
     let script = e.home.join(".local/share/kache/completions/kache.bash");
     let generated = std::fs::read(&script).unwrap();
     let run = |check, path: &std::ffi::OsStr| {
-        let mut command = e.cmd();
+        let mut command = e.init_cmd();
         command
             .args(["init", "--yes", "--no-service", "--json"])
             .env("PATH", path);
@@ -3532,7 +3556,7 @@ fn init_exports_the_test_runner_for_the_host() {
     );
     let export = format!("{var}='kache test-runner'; export {var}");
     let init = |e: &Env, args: &[&str], runner: Option<&str>, stdin: &str| {
-        let mut command = e.cmd();
+        let mut command = e.init_cmd();
         command
             .arg("init")
             .args(args)
@@ -3634,7 +3658,7 @@ fn init_exports_the_test_runner_for_the_host() {
 
     // No host triple, an unsupported shell, or a malformed block: no edit.
     let other = env();
-    let mut command = other.cmd();
+    let mut command = other.init_cmd();
     command
         .args(["init", "--no-service"])
         .env("RUSTC", other.home.join("no-rustc"))
@@ -3645,7 +3669,7 @@ fn init_exports_the_test_runner_for_the_host() {
         out.contains("rustc did not report its host target"),
         "{out}"
     );
-    let mut command = other.cmd();
+    let mut command = other.init_cmd();
     command
         .args(["init", "--no-service"])
         .env("RUSTC", &rustc)
@@ -3862,7 +3886,7 @@ fn init_noninteractive_writes_isolated_cargo_config() {
 fn init_repairs_each_half_of_terminal_setup_and_reports_activation() {
     let e = env();
     let shims = e.home.join(".local/lib/kache/shims");
-    e.cmd()
+    e.init_cmd()
         .args(["init", "--no-service"])
         .write_stdin("\ny\nn\n")
         .assert()
@@ -3870,7 +3894,7 @@ fn init_repairs_each_half_of_terminal_setup_and_reports_activation() {
     let rc = e.home.join(".bashrc");
     let configured = std::fs::read_to_string(&rc).unwrap();
     std::fs::write(&rc, "# new user configuration\n").unwrap();
-    e.cmd()
+    e.init_cmd()
         .args(["init", "--no-service"])
         .write_stdin("yes\nn\n")
         .assert()
@@ -3880,7 +3904,7 @@ fn init_repairs_each_half_of_terminal_setup_and_reports_activation() {
     let repaired = std::fs::read_to_string(&rc).unwrap();
 
     std::fs::remove_file(shims.join("cc")).unwrap();
-    e.cmd()
+    e.init_cmd()
         .args(["init", "--no-service"])
         .write_stdin("y\nn\n")
         .assert()
@@ -3891,7 +3915,7 @@ fn init_repairs_each_half_of_terminal_setup_and_reports_activation() {
         std::fs::canonicalize(shims.join("cc")).unwrap(),
         std::fs::canonicalize(KACHE_BIN.as_path()).unwrap()
     );
-    e.cmd()
+    e.init_cmd()
         .env(
             "PATH",
             // Shims first, then the compilers the earlier runs linked, so
@@ -3913,7 +3937,7 @@ fn init_repairs_each_half_of_terminal_setup_and_reports_activation() {
 
     std::fs::remove_file(shims.join("cc")).unwrap();
     std::fs::write(shims.join("cc"), "user-owned compiler").unwrap();
-    e.cmd()
+    e.init_cmd()
         .args(["init", "--no-service"])
         .write_stdin("y\n")
         .assert()
@@ -5005,6 +5029,13 @@ fn doctor_repair_removes_corrupted_entries() {
 fn doctor_repair_drops_entries_with_unparseable_metadata() {
     for has_mapping in [true, false] {
         let e = env();
+        // Durable entries: the daemon's flush evicts a pending entry whose
+        // metadata breaks before doctor could see it.
+        std::fs::write(
+            e.cache.join("config.toml"),
+            "[cache]\ndeferred_durability = false\n",
+        )
+        .unwrap();
         let project = scaffold_lib("metarepair", "pub fn m() -> u8 { 6 }\n");
         let target_dir = project.path().join("target");
         assert!(

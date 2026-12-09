@@ -1,5 +1,6 @@
 //! The daemon owns the pipeline; its frontend owns native Windows launches.
 
+use super::execution_policy::unfinished_reply;
 use super::*;
 use crate::invocation::{
     InvocationContext, InvocationEnv,
@@ -182,6 +183,21 @@ async fn write_reply(stream: &TokioStream, reply: &ExecutionReply) -> Result<()>
     Ok(())
 }
 
+/// Give a compile the frontend may already have committed back before it
+/// started, so the frontend compiles it locally (upstream #2121).
+async fn hand_back(stream: &TokioStream, reason: &str) -> Result<()> {
+    tokio::time::timeout(
+        PREPARE_TIMEOUT,
+        write_reply(
+            stream,
+            &ExecutionReply::Fallback {
+                reason: reason.into(),
+            },
+        ),
+    )
+    .await?
+}
+
 async fn decline(stream: &TokioStream, reason: impl ToString) -> Result<()> {
     tokio::time::timeout(
         PREPARE_TIMEOUT,
@@ -232,7 +248,9 @@ pub(super) async fn handle(
     .await??;
     let mut frame = Vec::new();
     let commit = tokio::select! {
-        _ = lifecycle.draining() => return Ok(()),
+        // The frontend may already have written Commit: closing silently
+        // would leave it to find a lost compile. Nothing has run: hand it back.
+        _ = lifecycle.draining() => return hand_back(stream, "daemon is shutting down").await,
         line = tokio::time::timeout(PREPARE_TIMEOUT, read_bounded_line(reader, &mut frame)) => line??,
     }.context("compiler frontend disconnected before Commit")?;
     anyhow::ensure!(
@@ -288,16 +306,21 @@ pub(super) async fn handle(
         let _activity = activity;
         let _permit = permit;
         let _priority = client_class.map(crate::platform::run_at_client_priority);
-        match prepared.entry {
+        // Read once the compile returned, and dropped with the worker.
+        let io = context.io.clone();
+        let result = match prepared.entry {
             ExecutionEntry::Compiler => crate::run_compiler_invocation(&prepared.args, context),
             ExecutionEntry::Original => crate::run_original_compiler_invocation(
                 &prepared.args,
                 context,
                 &prepared.executable,
             ),
-        }
+        };
+        (result, io.output_written())
     });
     let mut unexpected = [0u8; 1];
+    // A drain lets an accepted compile finish, as on Unix (not upstream
+    // #2121's cancel and hand back).
     let result = loop {
         let call = tokio::select! {
             biased;
@@ -325,11 +348,12 @@ pub(super) async fn handle(
             return Err(error);
         }
     };
+    // A pipeline error before any output is a cache failure, not a build
+    // failure: the worker has returned and the frontend compiles locally
+    // (upstream #2121).
     let reply = match result {
-        Ok(Ok(exit_code)) => ExecutionReply::Complete { exit_code },
-        Ok(Err(error)) => ExecutionReply::Failed {
-            message: format!("{error:#}"),
-        },
+        Ok((Ok(exit_code), _)) => ExecutionReply::Complete { exit_code },
+        Ok((Err(error), written)) => unfinished_reply(written, format!("{error:#}")),
         Err(error) => ExecutionReply::Failed {
             message: format!("compiler worker failed: {error}"),
         },

@@ -1,5 +1,6 @@
 //! Synchronous compiler handoff with fallback rights ending at the first Commit write,
-//! except when the daemon goes away after it (see [`Attempt::Lost`]).
+//! except when the daemon goes away after it (see [`Attempt::Lost`]) or hands
+//! the compile back (see [`Attempt::HandedBack`]).
 
 #[cfg(all(test, windows))]
 use crate::prelude::*;
@@ -80,6 +81,10 @@ fn mark_unresponsive(marker: &Path) {
     }
 }
 
+/// Set on the engine a frontend starts after [`Attempt::HandedBack`], so the
+/// engine compiles at once instead of asking a daemon again (upstream #2121).
+pub const HANDED_BACK_ENV: &str = "KACHE_EXECUTION_HANDED_BACK";
+
 /// How a hand-off ended when it permits local execution, or the exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
@@ -105,6 +110,14 @@ pub enum Attempt {
     /// daemon's peer check refused it before Commit. Starting a daemon
     /// cannot help, so none is started; the caller compiles locally.
     LocalOnly,
+    /// The daemon took the compile (Commit may have been sent) and gave it
+    /// back ([`ExecutionReply::Fallback`], upstream #2121) before anything
+    /// reached this client's output streams, once nothing it started could
+    /// still act: it was stopping before it began the compile, or the
+    /// compile's worker returned with a cache or daemon error. The caller
+    /// compiles locally, once, and neither asks nor starts a daemon for it:
+    /// that would only repeat what made the daemon give it up.
+    HandedBack,
 }
 
 impl Attempt {
@@ -112,7 +125,11 @@ impl Attempt {
     pub fn exit_code(self) -> Option<i32> {
         match self {
             Self::Completed(exit) => Some(exit),
-            Self::Declined | Self::Unavailable | Self::Lost | Self::LocalOnly => None,
+            Self::Declined
+            | Self::Unavailable
+            | Self::Lost
+            | Self::LocalOnly
+            | Self::HandedBack => None,
         }
     }
 }
@@ -232,9 +249,22 @@ fn permission_denied(error: &anyhow::Error) -> bool {
     })
 }
 
-fn finish_attempt(result: Result<i32>, committed: bool) -> Result<Attempt> {
+/// What an exchange the daemon answered to its end reports.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The daemon ran the compiler, which exited with this code.
+    Exit(i32),
+    /// The daemon handed the compile back ([`ExecutionReply::Fallback`]).
+    Fallback(String),
+}
+
+fn finish_attempt(result: Result<Outcome>, committed: bool) -> Result<Attempt> {
     match result {
-        Ok(exit) => Ok(Attempt::Completed(exit)),
+        Ok(Outcome::Exit(exit)) => Ok(Attempt::Completed(exit)),
+        Ok(Outcome::Fallback(reason)) => {
+            tracing::debug!(%reason, "daemon handed the compile back");
+            Ok(Attempt::HandedBack)
+        }
         Err(error) if !committed && error.downcast_ref::<DaemonDeclined>().is_some() => {
             tracing::debug!(%error, "daemon declined compiler execution");
             Ok(Attempt::Declined)
@@ -264,7 +294,7 @@ fn exchange(
     request: &ExecutionRequest,
     #[cfg(unix)] descriptors: &[BorrowedFd<'_>],
     committed: &mut bool,
-) -> Result<i32> {
+) -> Result<Outcome> {
     #[cfg(unix)]
     let (mut unix_client, broker_files) = if matches!(
         request.channels,
@@ -346,21 +376,28 @@ fn exchange(
     #[cfg(unix)]
     drop(broker_files);
 
-    stream.prepare_commit()?;
-    send_commit(&mut &stream, committed).context("sending compiler Commit")?;
     #[cfg(windows)]
+    stream.prepare_commit()?;
+    if let Err(error) = send_commit(&mut &stream, committed) {
+        // A daemon that began to stop before it read Commit hands the compile
+        // back and closes (upstream #2121). The read keeps the preparation
+        // deadline: nothing is running for this compile.
+        if let Ok(ExecutionReply::Fallback { reason }) = read_reply(&mut reader) {
+            return Ok(Outcome::Fallback(reason));
+        }
+        return Err(error.context("sending compiler Commit"));
+    }
     stream.commit_written()?;
-    ensure!(
-        matches!(
-            read_reply(&mut reader).context("waiting for compiler acceptance")?,
-            ExecutionReply::Accepted
-        ),
-        "daemon did not acknowledge compiler execution"
-    );
+    match read_reply(&mut reader).context("waiting for compiler acceptance")? {
+        ExecutionReply::Accepted => {}
+        ExecutionReply::Fallback { reason } => return Ok(Outcome::Fallback(reason)),
+        reply => bail!("daemon did not acknowledge compiler execution: {reply:?}"),
+    }
     #[cfg(windows)]
     loop {
         match read_reply(&mut reader)? {
-            ExecutionReply::Complete { exit_code } => return Ok(exit_code),
+            ExecutionReply::Complete { exit_code } => return Ok(Outcome::Exit(exit_code)),
+            ExecutionReply::Fallback { reason } => return Ok(Outcome::Fallback(reason)),
             ExecutionReply::Failed { message } => bail!("{message}"),
             ExecutionReply::WindowsControl { command } => {
                 write_message(&mut &stream, &client.execute_from(command, &stream))?;
@@ -386,7 +423,8 @@ fn exchange(
             continue;
         }
         return match read_reply(&mut reader).context("waiting for compiler completion")? {
-            ExecutionReply::Complete { exit_code } => Ok(exit_code),
+            ExecutionReply::Complete { exit_code } => Ok(Outcome::Exit(exit_code)),
+            ExecutionReply::Fallback { reason } => Ok(Outcome::Fallback(reason)),
             ExecutionReply::Failed { message } => bail!("{message}"),
             reply => bail!("invalid compiler completion: {reply:?}"),
         };
@@ -513,12 +551,17 @@ mod recovery_tests {
             Attempt::Lost
         );
         assert_eq!(
-            finish_attempt(Ok(17), true).unwrap(),
+            finish_attempt(Ok(Outcome::Exit(17)), true).unwrap(),
             Attempt::Completed(17)
+        );
+        assert_eq!(
+            finish_attempt(Ok(Outcome::Fallback("daemon is shutting down".into())), true).unwrap(),
+            Attempt::HandedBack
         );
         assert_eq!(Attempt::Completed(17).exit_code(), Some(17));
         assert_eq!(Attempt::Unavailable.exit_code(), None);
         assert_eq!(Attempt::LocalOnly.exit_code(), None);
+        assert_eq!(Attempt::HandedBack.exit_code(), None);
     }
 }
 
@@ -680,6 +723,14 @@ mod tests {
         AfterAccepted,
         FailedAfterAccepted,
         GarbageAfterAccepted,
+        /// The daemon hands the compile back right after Prepared and closes
+        /// without reading Commit (it began to stop).
+        FallbackBeforeCommit,
+        /// The daemon answers Commit with Fallback instead of Accepted.
+        FallbackForCommit,
+        /// The daemon accepts, then hands the compile back (its worker
+        /// returned a cache error before any output).
+        FallbackAfterAccepted,
     }
 
     struct Fixture {
@@ -811,6 +862,13 @@ mod tests {
                 if matches!(stage, Disconnect::AfterPrepared) {
                     return;
                 }
+                let fallback = ExecutionReply::Fallback {
+                    reason: "daemon is shutting down".into(),
+                };
+                if matches!(stage, Disconnect::FallbackBeforeCommit) {
+                    write_message(&mut stream, &fallback).unwrap();
+                    return;
+                }
                 line.clear();
                 reader.read_line(&mut line).unwrap();
                 assert_eq!(
@@ -820,7 +878,14 @@ mod tests {
                 if matches!(stage, Disconnect::AfterCommit) {
                     return;
                 }
+                if matches!(stage, Disconnect::FallbackForCommit) {
+                    write_message(&mut stream, &fallback).unwrap();
+                    return;
+                }
                 write_message(&mut stream, &ExecutionReply::Accepted).unwrap();
+                if matches!(stage, Disconnect::FallbackAfterAccepted) {
+                    write_message(&mut stream, &fallback).unwrap();
+                }
                 if matches!(stage, Disconnect::FailedAfterAccepted) {
                     write_message(
                         &mut stream,
@@ -909,6 +974,24 @@ mod tests {
             assert!(
                 error.to_string().contains("will not be run again locally"),
                 "{stage:?}: {error:#}"
+            );
+        }
+    }
+
+    /// A daemon that hands the compile back (upstream #2121), before it
+    /// read Commit, in place of Accepted or after it, lets the build compile
+    /// locally: an answer, not a loss, so nothing is cleaned up for it.
+    #[test]
+    fn a_daemon_fallback_hands_the_compile_back() {
+        for stage in [
+            Disconnect::FallbackBeforeCommit,
+            Disconnect::FallbackForCommit,
+            Disconnect::FallbackAfterAccepted,
+        ] {
+            assert_eq!(
+                attempted_exchange(stage).unwrap(),
+                Attempt::HandedBack,
+                "{stage:?}"
             );
         }
     }
@@ -1282,7 +1365,10 @@ mod windows_tests {
         // A complete peer must expose preparation errors, rather than letting
         // the availability fallback hide them behind the server's timeout.
         let result = if matches!(peer, Peer::Complete | Peer::Workspace) {
-            exchange(&path, &request, &mut false).map(Some)
+            exchange(&path, &request, &mut false).map(|outcome| match outcome {
+                Outcome::Exit(exit) => Some(exit),
+                Outcome::Fallback(_) => None,
+            })
         } else {
             try_execute(&path, &request)
         };

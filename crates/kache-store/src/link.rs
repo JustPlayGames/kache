@@ -620,6 +620,11 @@ fn link_to_target_via(
                 )?;
                 #[cfg(windows)]
                 warn_no_cow_restore_once(store_path, target_path, bytes, &reflink_err, false);
+                if strategy == LinkStrategy::WritableCopy {
+                    crate::opcounts::record_restore_copy_writable(bytes);
+                } else {
+                    crate::opcounts::record_restore_copy_executable(bytes);
+                }
                 crate::opcounts::record_copied(bytes);
                 Ok(())
             }
@@ -772,6 +777,9 @@ fn hardlink_or_copy_with_prelink_hook(
                     target_path.display()
                 );
                 crate::opcounts::record_restore_copy_exclusive(bytes);
+                if executable {
+                    crate::opcounts::record_restore_copy_exclusive_executable(bytes);
+                }
                 return copy_instead();
             }
         }
@@ -836,6 +844,9 @@ fn hardlink_or_copy_with_prelink_hook(
                     )
                 })?;
                 crate::opcounts::record_restore_copy_exclusive(bytes);
+                if executable {
+                    crate::opcounts::record_restore_copy_exclusive_executable(bytes);
+                }
                 return copy_instead();
             }
             Err(source_error) => {
@@ -5985,6 +5996,81 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Without reflink, every copied byte of a restore names one reason: a
+    /// writable output, a file that runs or loads, or the exclusive-carrier
+    /// rule, whose loadable part is counted apart (KACHE copy attribution).
+    #[test]
+    #[cfg(unix)]
+    fn no_cow_restore_copies_name_their_reason() {
+        let _guard = SHARED_TEST_LOCK.lock().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob = |name: &str, body: &[u8], mode: u32| {
+            let path = dir.path().join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let meta = blob("meta.rmeta", b"metadata", 0o444);
+        let program = blob("test-program", b"a test program", 0o555);
+        let script = blob("build-script-build", b"a build script program", 0o555);
+        let rlib = blob("lib.rlib", b"an rlib without its rmeta", 0o444);
+        let out = |name: &str| dir.path().join("tree").join(name);
+
+        let _scope = crate::opcounts::InvocationByteScope::enter();
+        link_to_target_via(
+            &meta,
+            &out("a.rmeta"),
+            LinkStrategy::WritableCopy,
+            no_reflink,
+        )
+        .unwrap();
+        link_to_target_via(&program, &out("prog"), LinkStrategy::Copy, no_reflink).unwrap();
+        // The first consumer of each shareable blob links; the second copies.
+        for tree in ["one", "two"] {
+            let script_out = out(&format!("{tree}-build-script"));
+            link_to_target_via(
+                &script,
+                &script_out,
+                LinkStrategy::ExecutableHardlink,
+                no_reflink,
+            )
+            .unwrap();
+            link_to_target_via(
+                &rlib,
+                &out(&format!("{tree}.rlib")),
+                LinkStrategy::Hardlink,
+                no_reflink,
+            )
+            .unwrap();
+        }
+
+        let len = |path: &Path| fs::metadata(path).unwrap().len();
+        let (writable, executable) = (len(&meta), len(&program));
+        let (exclusive_exe, exclusive_plain) = (len(&script), len(&rlib));
+        assert_eq!(crate::opcounts::restore_copy_writable_bytes(), writable);
+        assert_eq!(crate::opcounts::restore_copy_executable_bytes(), executable);
+        assert_eq!(
+            crate::opcounts::restore_copy_exclusive_executable_bytes(),
+            exclusive_exe
+        );
+        assert_eq!(
+            crate::opcounts::restore_copy_exclusive_bytes(),
+            exclusive_exe + exclusive_plain
+        );
+        assert_eq!(
+            crate::opcounts::copied_bytes(),
+            writable + executable + exclusive_exe + exclusive_plain,
+            "every copied byte has its reason"
+        );
+        assert_eq!(
+            crate::opcounts::hardlinked_bytes(),
+            exclusive_exe + exclusive_plain,
+            "each first consumer linked"
+        );
     }
 
     #[cfg(unix)]

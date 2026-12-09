@@ -14,7 +14,10 @@
 //! the preserved script's file name, the pinned kache's path relative to the
 //! profile directory, and the way up from this directory to the profile
 //! directory, each NUL-terminated. A record without the third field comes
-//! from a kache that only knew Cargo's legacy layout. It execs that kache with the
+//! from a kache that only knew Cargo's legacy layout. A missing, empty or
+//! cut-short record (a power loss) runs `<invoked>.kache-real`, or in Cargo's
+//! legacy layout `build_script_<name>-<hash>.kache-real`, directly. It
+//! execs that kache with the
 //! path Cargo invoked in `KACHE_BUILD_SCRIPT_PATH`. When that kache is gone (a
 //! pruned or partially restored target directory) it execs the preserved
 //! script directly: uncached is always acceptable.
@@ -108,8 +111,13 @@ pub unsafe extern "C" fn main(
         let length = read_file(&record_path, &mut record);
         let mut fields = record[..length].split(|&byte| byte == 0);
         let (Some(real_name), Some(kache_relative)) = (fields.next(), fields.next()) else {
-            fail(b"kache: build-script launcher found no .kache-launch record\n");
+            run_unrecorded(invoked, argv, argc, envp);
         };
+        // An empty name is a record a power loss emptied or filled with
+        // zeros, not one kache wrote: as if there were none.
+        if real_name.is_empty() {
+            run_unrecorded(invoked, argv, argc, envp);
+        }
         if !real_name.ends_with(REAL_SUFFIX) || real_name.contains(&b'/') {
             fail(b"kache: build-script launcher found an invalid preserved script name\n");
         }
@@ -130,6 +138,66 @@ pub unsafe extern "C" fn main(
         execve(real.as_ptr().cast(), arguments, envp);
         fail(b"kache: build-script launcher could not exec kache or the preserved script\n")
     }
+}
+
+/// No usable record beside the launcher: none, or one a power loss left
+/// empty, zero-filled or cut short (kache writes it without `fsync`). Run the
+/// script kache preserved under the invoked path's own name, uncached, as
+/// kache's own lookup does for a directory without a record; the next install
+/// writes the record again. In Cargo's older layout the script runs through
+/// another name ([`legacy_real`]).
+unsafe fn run_unrecorded(
+    invoked: &[u8],
+    argv: *const *const c_char,
+    argc: usize,
+    envp: *const *const c_char,
+) -> ! {
+    // SAFETY: the caller passes main's own `argv` (`argc` entries) and
+    // `envp`; `real` is NUL-terminated by `join`.
+    unsafe {
+        let direct = join(&[invoked, REAL_SUFFIX]);
+        for real in [Some(direct), legacy_real(invoked)].into_iter().flatten() {
+            if access(real.as_ptr().cast(), X_OK) == 0 {
+                detach_out_dir(envp);
+                let arguments = replace_first(argv, argc, real.as_ptr().cast());
+                execve(real.as_ptr().cast(), arguments, envp);
+            }
+        }
+        fail(b"kache: build-script launcher found no .kache-launch record\n")
+    }
+}
+
+/// The script kache preserved for a launcher Cargo's older layout runs:
+/// `<profile>/build/<pkg>-<hash>/build-script-<name>` is a hard link to the
+/// compiled `build_script_<name>-<hash>`, which kache preserved as
+/// `build_script_<name>-<hash>.kache-real`. `None` for any other path.
+fn legacy_real(invoked: &[u8]) -> Option<[u8; PATH_CAPACITY]> {
+    const LEGACY_PREFIX: &[u8] = b"build-script-";
+    let slash = invoked.iter().rposition(|&byte| byte == b'/')?;
+    let (directory, name) = (&invoked[..=slash], &invoked[slash + 1..]);
+    if !name.starts_with(LEGACY_PREFIX) || name.len() > 255 {
+        return None;
+    }
+    let parent = &directory[..slash];
+    let parent = &parent[parent
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |at| at + 1)..];
+    let hash = &parent[parent.iter().rposition(|&byte| byte == b'-')? + 1..];
+    if hash.is_empty() || !hash.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut crate_name = [0u8; 255];
+    for (to, &from) in crate_name.iter_mut().zip(name) {
+        *to = if from == b'-' { b'_' } else { from };
+    }
+    Some(join(&[
+        directory,
+        &crate_name[..name.len()],
+        b"-",
+        hash,
+        REAL_SUFFIX,
+    ]))
 }
 
 /// The bytes of a NUL-terminated string, without the NUL.

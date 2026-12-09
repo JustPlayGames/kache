@@ -332,7 +332,7 @@ fn record_bytes(path: &OsStr) -> Result<&[u8]> {
 }
 
 /// [`install_shim`]'s launcher for one binary.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) fn install(executable: &Path) -> Result<()> {
     install_unless(executable, |_| false)
 }
@@ -355,7 +355,13 @@ fn install_unless(executable: &Path, leave: impl FnOnce(&str) -> bool) -> Result
         lock_unit_directory(directory).context("locking the build-script launcher installation")?;
     // An earlier install already put the launcher here and preserved the
     // script. Preserving the launcher in its place would lose the script.
+    // Its record may not have survived a power loss: write it again.
     if is_launcher(executable) {
+        if recorded_script(executable).is_none()
+            && let Some(real) = find_preserved(executable).filter(|real| !is_launcher(real))
+        {
+            write_launch_record(&real)?;
+        }
         return Ok(());
     }
     let binary_hash = kache_store::file_hash::hash_file(executable)?;
@@ -366,42 +372,13 @@ fn install_unless(executable: &Path, leave: impl FnOnce(&str) -> bool) -> Result
     let modified = metadata.modified()?;
     let real = with_suffix(executable, REAL_SUFFIX);
     let action = with_suffix(executable, ACTION_SUFFIX);
-    let record = executable
-        .parent()
-        .context("build script has no parent directory")?
-        .join(LAUNCH_RECORD);
+    let record = directory.join(LAUNCH_RECORD);
+    let record_contents = launch_record_contents(&real)?;
 
-    // The profile directory is what the launcher can reach relatively when
-    // the target directory moves.
-    let directory = executable
-        .parent()
-        .context("build script has no parent directory")?;
-    let profile = crate::cargo_layout::build_script_dir_profile(directory)
-        .context("build script is not under a Cargo profile directory")?;
-    let to_profile = relative_to_ancestor(directory, profile)
-        .context("build script is not below its profile directory")?;
-    let kache = std::env::current_exe().context("locating the kache executable")?;
-    let pinned = pin_kache(&kache, profile)?;
-    let relative = pinned
-        .strip_prefix(profile)
-        .context("pinned kache is outside the profile directory")?;
-
-    std::fs::rename(executable, &real).context("preserving the build script")?;
+    let preserved = preserve_script(executable, &real).context("preserving the build script")?;
     let installed = (|| -> Result<()> {
         std::fs::write(&action, &binary_hash)?;
-        let real_name = real.file_name().context("preserved script has no name")?;
-        std::fs::write(
-            &record,
-            [
-                record_bytes(real_name)?,
-                b"\0",
-                record_bytes(relative.as_os_str())?,
-                b"\0",
-                to_profile.as_bytes(),
-                b"\0",
-            ]
-            .concat(),
-        )?;
+        replace_file(&record, &record_contents)?;
         let temporary = with_suffix(executable, ".kache-launcher");
         std::fs::write(&temporary, LAUNCHER)?;
         #[cfg(unix)]
@@ -422,10 +399,128 @@ fn install_unless(executable: &Path, leave: impl FnOnce(&str) -> bool) -> Result
     if let Err(error) = installed {
         let _ = std::fs::remove_file(&action);
         let _ = std::fs::remove_file(&record);
-        let _ = std::fs::rename(&real, executable);
+        match preserved {
+            // The script never left its name: only the second link goes.
+            Preserved::Linked => {
+                let _ = std::fs::remove_file(&real);
+            }
+            Preserved::Moved => {
+                let _ = std::fs::rename(&real, executable);
+            }
+        }
         return Err(error);
     }
     remove_unrecorded_scripts(directory, &real);
+    Ok(())
+}
+
+/// How [`preserve_script`] kept the compiled script.
+#[cfg(any(unix, windows))]
+enum Preserved {
+    /// Linked as the preserved script; Cargo's name still holds it too.
+    Linked,
+    /// Renamed to the preserved script's name.
+    Moved,
+}
+
+/// Keep the compiled script at `real`, its preserved name.
+///
+/// On Unix it is linked there and keeps Cargo's name until the launcher is
+/// renamed over that name. Renaming a file over an existing one makes ext4
+/// (its default `auto_da_alloc`) and btrfs write the new file's data before
+/// the rename can reach the disk, so a power loss leaves the compiled script
+/// or the whole launcher at that name, never an empty file Cargo cannot
+/// execute. Renamed onto a free name, as before, the launcher could be left
+/// empty, and the build failed with "Exec format error" until the package
+/// was cleaned. The ordering costs about 3 ms an install (ext4 starts the
+/// launcher's write-back); an `fsync` of the launcher and the record cost
+/// 47 ms an install (p99 240-350 ms) on a build machine at load 55, its
+/// journal commit writing the compiled script's unwritten bytes too, for up
+/// to 300 installs in a fresh target. A file system without hard links, and
+/// Windows, rename the script aside as before.
+#[cfg(any(unix, windows))]
+fn preserve_script(executable: &Path, real: &Path) -> std::io::Result<Preserved> {
+    if cfg!(unix) {
+        let linked = with_suffix(real, ".link");
+        let _ = std::fs::remove_file(&linked);
+        if std::fs::hard_link(executable, &linked).is_ok() {
+            let renamed = std::fs::rename(&linked, real);
+            // A rename between two links of one file (`real` already linked
+            // to the script, as a restore from the same blob leaves it)
+            // removes neither name.
+            let _ = std::fs::remove_file(&linked);
+            return renamed.map(|()| Preserved::Linked);
+        }
+    }
+    std::fs::rename(executable, real)?;
+    Ok(Preserved::Moved)
+}
+
+/// The launch record for the preserved script `real`: its file name, the
+/// pinned kache relative to the profile directory (pinned here if need be),
+/// and the way up from `real`'s directory to the profile directory, each
+/// NUL-terminated.
+#[cfg(any(unix, windows))]
+fn launch_record_contents(real: &Path) -> Result<Vec<u8>> {
+    // The profile directory is what the launcher can reach relatively when
+    // the target directory moves.
+    let directory = real
+        .parent()
+        .context("build script has no parent directory")?;
+    let profile = crate::cargo_layout::build_script_dir_profile(directory)
+        .context("build script is not under a Cargo profile directory")?;
+    let to_profile = relative_to_ancestor(directory, profile)
+        .context("build script is not below its profile directory")?;
+    let kache = std::env::current_exe().context("locating the kache executable")?;
+    let pinned = pin_kache(&kache, profile)?;
+    let relative = pinned
+        .strip_prefix(profile)
+        .context("pinned kache is outside the profile directory")?;
+    let real_name = real.file_name().context("preserved script has no name")?;
+    Ok([
+        record_bytes(real_name)?,
+        b"\0",
+        record_bytes(relative.as_os_str())?,
+        b"\0",
+        to_profile.as_bytes(),
+        b"\0",
+    ]
+    .concat())
+}
+
+/// Write the launch record beside the preserved script `real` again: one a
+/// power loss emptied or cut short, under the directory's install lock.
+#[cfg(any(unix, windows))]
+fn write_launch_record(real: &Path) -> Result<()> {
+    let directory = real
+        .parent()
+        .context("build script has no parent directory")?;
+    let contents = launch_record_contents(real)?;
+    replace_file(&directory.join(LAUNCH_RECORD), &contents)
+        .context("writing the build-script launch record again")?;
+    tracing::debug!(
+        "wrote the build-script launch record beside {} again",
+        real.display()
+    );
+    Ok(())
+}
+
+/// Put `contents` at `path` through a temporary beside it and a rename, so a
+/// reader never sees part of it and, over an existing file, ext4 and btrfs
+/// write the bytes before the rename (see [`preserve_script`]). A rename
+/// Windows refuses (the file held open without delete sharing) writes in
+/// place instead. Callers hold the directory's install lock.
+#[cfg(any(unix, windows))]
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let temporary = with_suffix(path, ".tmp");
+    std::fs::write(&temporary, contents)?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        if !cfg!(windows) {
+            return Err(error);
+        }
+        std::fs::write(path, contents)?;
+    }
     Ok(())
 }
 
@@ -476,10 +571,12 @@ pub(crate) fn stage_compiled_script(
     executable: &Path,
     temporary_directory: &Path,
 ) -> Result<tempfile::TempPath> {
-    let mut staged = tempfile::Builder::new()
-        .prefix("kache-build-script-artifact-")
-        .tempfile_in(temporary_directory)
-        .context("creating a private build-script artifact")?;
+    let mut staged = crate::wrapper::staging_tempfile(
+        tempfile::Builder::new().prefix("kache-build-script-artifact-"),
+        temporary_directory,
+        executable,
+    )
+    .context("creating a private build-script artifact")?;
     if kache_fs::try_clone_extents_into(executable, staged.as_file()).is_err() {
         // Copy bytes without copying source permissions into the temporary directory.
         let mut input = std::fs::File::open(executable)
@@ -558,7 +655,7 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
         .join(SHIM_DIR)
         .join(&identity.finalize().to_hex()[..32]);
     let pinned = directory.join(PINNED_NAME);
-    if pinned_in_place(&pinned) {
+    if pinned_in_place(&pinned, metadata.len()) {
         return Ok(pinned);
     }
     std::fs::create_dir_all(&directory)?;
@@ -570,7 +667,7 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
     if let Err(error) = std::fs::rename(&staged, &pinned) {
         // Windows refuses to replace an image that is running: a launcher
         // another build started runs the copy a concurrent installer pinned.
-        if cfg!(windows) && pinned_in_place(&pinned) {
+        if cfg!(windows) && pinned_in_place(&pinned, metadata.len()) {
             return Ok(pinned);
         }
         return Err(error.into());
@@ -611,19 +708,22 @@ const PINNED_NAME: &str = "kache";
 const PINNED_NAME: &str = "kache.exe";
 
 /// Whether a pinned copy is in place as a file of its own (on Unix not a
-/// symlink and not a hard link another pin could rewrite).
+/// symlink and not a hard link another pin could rewrite) and `size` bytes
+/// long, the binary's size: the pin's directory is named for that size, so a
+/// pin of another size lost its bytes. A power loss before the copy reached
+/// the disk left an empty one (2026-12-05); every launcher then fell back to
+/// running its script uncached, and no install pinned it again.
 #[cfg(any(unix, windows))]
-fn pinned_in_place(pinned: &Path) -> bool {
+fn pinned_in_place(pinned: &Path, size: u64) -> bool {
     std::fs::symlink_metadata(pinned).is_ok_and(|metadata| {
         #[cfg(unix)]
-        {
+        let own = {
             use std::os::unix::fs::MetadataExt;
-            metadata.is_file() && metadata.nlink() == 1
-        }
+            metadata.nlink() == 1
+        };
         #[cfg(windows)]
-        {
-            metadata.is_file()
-        }
+        let own = true;
+        metadata.is_file() && own && metadata.len() == size
     })
 }
 
@@ -759,6 +859,7 @@ fn find_real(invoked: &Path) -> Option<PathBuf> {
 
 /// The preserved script the launch record beside `invoked` names: `None`
 /// without a record, `Some(None)` for a record that names no script here.
+/// A torn record ([`torn_record`]) counts as none.
 fn recorded_script(invoked: &Path) -> Option<Option<PathBuf>> {
     let directory = invoked.parent()?;
     let record = match std::fs::read(directory.join(LAUNCH_RECORD)) {
@@ -766,8 +867,140 @@ fn recorded_script(invoked: &Path) -> Option<Option<PathBuf>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(None),
     };
+    if torn_record(&record) {
+        return None;
+    }
     let name = record.split(|&byte| byte == 0).next().unwrap_or_default();
     Some(record_script_name(name).map(|name| directory.join(name)))
+}
+
+/// Whether a launch record holds less than kache ever writes (two
+/// NUL-terminated fields, the first a script's name): empty, zero-filled or
+/// cut short, as a power loss leaves a file whose bytes had not reached the
+/// disk. The launcher and kache treat it as no record at all, so the build
+/// runs the script instead of failing until the package is cleaned, and the
+/// next install writes it again ([`install_unless`]).
+fn torn_record(record: &[u8]) -> bool {
+    let mut fields = record.split(|&byte| byte == 0);
+    !matches!((fields.next(), fields.next()), (Some(name), Some(_)) if !name.is_empty())
+}
+
+/// Whether the launcher whose launch record in `directory` holds `record` is
+/// one a power loss tore: the record ([`torn_record`]), or the launcher or
+/// the script it runs empty, zero-filled or missing. Target seeding leaves
+/// such a unit out: copied, it fails the new target's build ("Exec format
+/// error") where Cargo, without it, compiles the script and kache installs a
+/// whole launcher. Reads a byte of each file.
+#[cfg(any(unix, windows))]
+pub(crate) fn torn_launcher(directory: &Path, record: &[u8]) -> bool {
+    if torn_record(record) {
+        return true;
+    }
+    let real = record.split(|&byte| byte == 0).next().unwrap_or_default();
+    if record_script_name(real).is_none() {
+        return true;
+    }
+    let launcher = &real[..real.len() - REAL_SUFFIX.len()];
+    [launcher, real]
+        .into_iter()
+        .any(|name| file_name_of(name).is_none_or(|name| emptied(&directory.join(name))))
+}
+
+/// Whether `path` holds nothing a program could start with: missing,
+/// unreadable, empty, or its first byte zero, as a power loss leaves a file
+/// whose bytes had not reached the disk (every executable format starts
+/// with another byte). Reads one byte.
+#[cfg(any(unix, windows))]
+fn emptied(path: &Path) -> bool {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    !std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut first))
+        .is_ok_and(|read| read == 1 && first[0] != 0)
+}
+
+/// Remove every build-script launcher in the Cargo target `target` that a
+/// power loss left empty or zero-filled ([`emptied`]), with the name Cargo's
+/// legacy layout links to it, or whose preserved script it emptied (with
+/// that script), and say how many files went. Cargo runs such
+/// a launcher itself and fails ("%1 is not a valid Win32 application", os
+/// error 193, or 1392 on Windows) on every build, and nothing of kache's runs
+/// before that to see it: Cargo keeps the script's compilation fresh. With
+/// the launcher gone, Cargo compiles the script again and kache installs a
+/// whole launcher. Only directories kache installed a launcher in (a launch
+/// record or a preserved script) are looked at, and only files that start
+/// as no program does, and launchers whose script is one, are removed, so a
+/// build running meanwhile loses nothing it could run. `kache doctor --repair-build-scripts` on Windows,
+/// where the in-place repair of Unix does not exist.
+#[cfg(any(windows, test))]
+pub(crate) fn remove_emptied_launchers(target: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for profile in crate::unit_prune::profiles(target) {
+        for unit in crate::unit_prune::units(&profile) {
+            let directory = match unit {
+                crate::unit_prune::Unit::Shared { package, hash, .. } => {
+                    profile.join("build").join(format!("{package}-{hash}"))
+                }
+                crate::unit_prune::Unit::PerUnit { dir } => dir.join("out"),
+            };
+            removed += remove_emptied_in(&directory).with_context(|| {
+                format!("removing emptied launchers in {}", directory.display())
+            })?;
+        }
+    }
+    Ok(removed)
+}
+
+/// [`remove_emptied_launchers`] in one unit's build-script directory, under
+/// its install lock. The launchers are the names of its preserved scripts
+/// without their suffix, and Cargo's legacy links to them,
+/// `build-script-<name>`.
+#[cfg(any(windows, test))]
+fn remove_emptied_in(directory: &Path) -> Result<usize> {
+    let names: Vec<String> = match std::fs::read_dir(directory) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let preserved: Vec<&str> = names
+        .iter()
+        .filter_map(|name| name.strip_suffix(REAL_SUFFIX))
+        .filter(|stem| !stem.is_empty())
+        .collect();
+    if preserved.is_empty() && !names.iter().any(|name| name == LAUNCH_RECORD) {
+        return Ok(0);
+    }
+    let linked = names.iter().map(String::as_str).filter(|name| {
+        let stem = name
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .unwrap_or(name);
+        stem.starts_with("build-script-") && !stem.contains('.')
+    });
+    let mut launchers: Vec<&str> = preserved.into_iter().chain(linked).collect();
+    launchers.sort_unstable();
+    launchers.dedup();
+    let file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let _guard = lock_unit_directory(directory)?;
+    let mut removed = 0;
+    for name in launchers {
+        let launcher = directory.join(name);
+        // A preserved script the power loss emptied leaves its launcher
+        // nothing to run: both go, and Cargo compiles the script again.
+        let script = with_suffix(&launcher, REAL_SUFFIX);
+        let script_lost = file(&script) && emptied(&script);
+        if file(&launcher) && (script_lost || emptied(&launcher)) {
+            std::fs::remove_file(&launcher)?;
+            removed += 1;
+        }
+        if script_lost {
+            std::fs::remove_file(&script)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// A launch record's script name as a file name: it ends in the preserved
@@ -779,6 +1012,11 @@ fn record_script_name(name: &[u8]) -> Option<&OsStr> {
     {
         return None;
     }
+    file_name_of(name)
+}
+
+/// A launch record's bytes as a name: as they are on Unix, UTF-8 elsewhere.
+fn file_name_of(name: &[u8]) -> Option<&OsStr> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -4878,6 +5116,25 @@ mod tests {
         assert_eq!(output.stdout, b"pinned\n");
     }
 
+    /// A pin a power loss left empty (its copy never reached the disk) is
+    /// pinned again, not kept as in place.
+    #[cfg(unix)]
+    #[test]
+    fn pinned_kache_replaces_a_pin_that_lost_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("kache");
+        kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho pinned\n");
+        let profile = dir.path().join("target/debug");
+        let pinned = pin_kache(&executable, &profile).unwrap();
+        std::fs::write(&pinned, b"").unwrap();
+
+        assert_eq!(pin_kache(&executable, &profile).unwrap(), pinned);
+        assert_eq!(
+            std::fs::read(&pinned).unwrap(),
+            std::fs::read(&executable).unwrap()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn pinned_kache_detaches_a_pin_shared_with_another_profile() {
@@ -8417,6 +8674,10 @@ mod tests {
 
             assert_eq!(ino(&real), ino(&blob));
             assert_ne!(ino(&executable), ino(&blob));
+            assert!(
+                !with_suffix(&real, ".link").exists(),
+                "no third name of the blob is left behind"
+            );
             assert_eq!(
                 std::fs::read_to_string(&blob).unwrap(),
                 "#!/bin/sh\necho real\n"
@@ -8795,6 +9056,306 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("preserved build script is invalid")
         );
+    }
+
+    /// A power loss before the launch record's bytes reached the disk leaves
+    /// it empty, zero-filled or cut short (kache writes it without `fsync`).
+    /// The launcher then runs the preserved script, as kache does for a
+    /// directory without a record, instead of failing the build until the
+    /// package is cleaned, and the next install over the launcher writes
+    /// the record again.
+    #[cfg(unix)]
+    #[test]
+    fn a_torn_launch_record_runs_the_script_and_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("debug/build/pkg/0123456789abcdef/out");
+        std::fs::create_dir_all(&unit).unwrap();
+        let executable = unit.join("build_script_build");
+        kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
+        install(&executable).unwrap();
+        let real = with_suffix(&executable, REAL_SUFFIX);
+        let record_path = unit.join(LAUNCH_RECORD);
+        let written = std::fs::read(&record_path).unwrap();
+        for torn in [&b""[..], &[0; 108][..], &written[..9]] {
+            std::fs::write(&record_path, torn).unwrap();
+            let output = bounded_launcher_output(&executable);
+            assert!(
+                output.status.success(),
+                "{torn:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "real\n");
+            assert_eq!(find_real(&executable), Some(real.clone()), "{torn:?}");
+        }
+        std::fs::remove_file(&record_path).unwrap();
+        assert!(bounded_launcher_output(&executable).status.success());
+
+        std::fs::write(&record_path, b"").unwrap();
+        install(&executable).unwrap();
+        assert_eq!(std::fs::read(&record_path).unwrap(), written);
+        assert!(is_launcher(&executable));
+    }
+
+    /// A launcher a power loss emptied or zero-filled, or whose preserved
+    /// script it emptied, fails every build on Windows (os error 193 or
+    /// 1392) and nothing of kache's runs first to mend it: Cargo keeps the
+    /// script's compilation fresh. `kache doctor --repair-build-scripts`
+    /// removes it there, with Cargo's legacy link to it, so Cargo compiles the
+    /// script again. Whole launchers, Cargo's other files and directories
+    /// kache never installed in stay. Shared with Unix; runs on Windows too.
+    #[test]
+    fn an_emptied_launcher_is_removed_for_cargo_to_compile_again() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let write = |path: &Path, bytes: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        for per_unit in [true, false] {
+            for torn in [
+                None,
+                Some(("launcher", 0)),
+                Some(("launcher", 4096)),
+                Some(("script", 0)),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let profile = dir.path().join("target").join("debug");
+                let (directory, launcher, linked) = if per_unit {
+                    let unit = profile.join("build").join("dep").join("0123456789abcdef");
+                    std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+                    let out = unit.join("out");
+                    (
+                        out.clone(),
+                        out.join(format!("build_script_build{exe}")),
+                        None,
+                    )
+                } else {
+                    let named = "dep-0123456789abcdef";
+                    std::fs::create_dir_all(profile.join(".fingerprint").join(named)).unwrap();
+                    let unit = profile.join("build").join(named);
+                    let launcher = unit.join(format!("build_script_build-0123456789abcdef{exe}"));
+                    (
+                        unit.clone(),
+                        launcher,
+                        Some(unit.join(format!("build-script-build{exe}"))),
+                    )
+                };
+                let script = with_suffix(&launcher, REAL_SUFFIX);
+                let record = directory.join(LAUNCH_RECORD);
+                let dep_info = directory.join("build_script_build-0123456789abcdef.d");
+                write(&launcher, b"MZ launcher");
+                write(&script, b"MZ script");
+                write(&record, b"record\0pin\0../../\0");
+                write(&dep_info, b"dep-info");
+                if let Some(linked) = &linked {
+                    std::fs::hard_link(&launcher, linked).unwrap();
+                }
+                match torn {
+                    // Written in place, as a power loss leaves it: a hard
+                    // link to it shows the same bytes.
+                    Some(("launcher", zeros)) => write(&launcher, &vec![0; zeros]),
+                    Some((_, zeros)) => write(&script, &vec![0; zeros]),
+                    None => {}
+                }
+                // Cargo's own unit beside it, with an empty file of that name.
+                let foreign = profile.join("build").join("other-1111111111111111");
+                std::fs::create_dir_all(profile.join(".fingerprint/other-1111111111111111"))
+                    .unwrap();
+                write(&foreign.join(format!("build-script-build{exe}")), b"");
+
+                let removed = remove_emptied_launchers(&dir.path().join("target")).unwrap();
+                // The launcher and Cargo's link to it, or the launcher and
+                // its script.
+                let expected = match torn {
+                    None => 0,
+                    Some(("launcher", _)) => 1 + usize::from(linked.is_some()),
+                    Some(_) => 2,
+                };
+                let label = format!("per_unit {per_unit} {torn:?}");
+                assert_eq!(removed, expected, "{label}");
+                assert_eq!(launcher.exists(), torn.is_none(), "{label}");
+                assert_eq!(script.exists(), torn != Some(("script", 0)), "{label}");
+                if let Some(linked) = &linked {
+                    assert_eq!(
+                        linked.exists(),
+                        !matches!(torn, Some(("launcher", _))),
+                        "{label}: Cargo's link to an emptied launcher goes with it"
+                    );
+                }
+                assert!(record.exists() && dep_info.exists(), "{label}");
+                assert!(
+                    foreign.join(format!("build-script-build{exe}")).exists(),
+                    "{label}"
+                );
+                assert_eq!(
+                    remove_emptied_launchers(&dir.path().join("target")).unwrap(),
+                    0
+                );
+            }
+        }
+    }
+
+    /// Cargo's older layout runs a build script as `build-script-<name>`, a
+    /// hard link to the compiled `build_script_<name>-<hash>`, which kache
+    /// preserved under that compiled name. A torn record there runs it too,
+    /// instead of failing the build until the package is cleaned.
+    #[cfg(unix)]
+    #[test]
+    fn a_torn_launch_record_runs_the_script_in_cargos_legacy_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        for (unit, compiled, invoked) in [
+            (
+                "pkg-0123456789abcdef",
+                "build_script_build-0123456789abcdef",
+                "build-script-build",
+            ),
+            (
+                "my-pkg-fedcba9876543210",
+                "build_script_my_build-fedcba9876543210",
+                "build-script-my-build",
+            ),
+        ] {
+            let unit = dir.path().join("debug/build").join(unit);
+            std::fs::create_dir_all(&unit).unwrap();
+            let executable = unit.join(compiled);
+            kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
+            install(&executable).unwrap();
+            let invoked = unit.join(invoked);
+            std::fs::hard_link(&executable, &invoked).unwrap();
+            let record_path = unit.join(LAUNCH_RECORD);
+            let written = std::fs::read(&record_path).unwrap();
+            for torn in [&b""[..], &[0; 108][..], &written[..9]] {
+                std::fs::write(&record_path, torn).unwrap();
+                let output = bounded_launcher_output(&invoked);
+                assert!(
+                    output.status.success(),
+                    "{}, {torn:?}: {}",
+                    invoked.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&output.stdout), "real\n");
+                assert_eq!(
+                    find_real(&invoked),
+                    Some(with_suffix(&executable, REAL_SUFFIX))
+                );
+            }
+        }
+    }
+
+    /// A copy of the system's `cmd.exe` as a stand-in build script, which
+    /// [`windows_launcher_output`]'s arguments make print `real`.
+    #[cfg(windows)]
+    fn windows_stand_in_script(path: &Path) {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        std::fs::copy(Path::new(&system).join(r"System32\cmd.exe"), path).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn windows_launcher_output(executable: &Path) -> std::process::Output {
+        let mut child = Command::new(executable)
+            .args(["/d", "/c", "echo real"])
+            .env_remove("OUT_DIR")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("launcher did not stop");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    /// Windows port of `a_torn_launch_record_runs_the_script_and_is_written_again`.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_torn_launch_record_runs_the_script_and_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join(r"debug\build\pkg\0123456789abcdef\out");
+        std::fs::create_dir_all(&unit).unwrap();
+        let executable = unit.join("build_script_build.exe");
+        windows_stand_in_script(&executable);
+        install_unless(&executable, |_| false).unwrap();
+        assert!(is_launcher(&executable));
+        let real = with_suffix(&executable, REAL_SUFFIX);
+        let record_path = unit.join(LAUNCH_RECORD);
+        let written = std::fs::read(&record_path).unwrap();
+        for torn in [&b""[..], &[0; 108][..], &written[..9]] {
+            std::fs::write(&record_path, torn).unwrap();
+            let output = windows_launcher_output(&executable);
+            assert!(
+                output.status.success(),
+                "{torn:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "real");
+            assert_eq!(find_real(&executable), Some(real.clone()), "{torn:?}");
+        }
+        std::fs::remove_file(&record_path).unwrap();
+        assert!(windows_launcher_output(&executable).status.success());
+
+        std::fs::write(&record_path, b"").unwrap();
+        install_unless(&executable, |_| false).unwrap();
+        assert_eq!(std::fs::read(&record_path).unwrap(), written);
+        assert!(is_launcher(&executable));
+        assert!(!with_suffix(&record_path, ".tmp").exists());
+    }
+
+    /// Windows port of `a_torn_launch_record_runs_the_script_in_cargos_legacy_layout`.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_torn_launch_record_runs_the_script_in_cargos_legacy_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        for (unit, compiled, invoked) in [
+            (
+                "pkg-0123456789abcdef",
+                "build_script_build-0123456789abcdef.exe",
+                "build-script-build.exe",
+            ),
+            (
+                "my-pkg-fedcba9876543210",
+                "build_script_my_build-fedcba9876543210.exe",
+                "build-script-my-build.exe",
+            ),
+        ] {
+            let unit = dir.path().join(r"debug\build").join(unit);
+            std::fs::create_dir_all(&unit).unwrap();
+            let executable = unit.join(compiled);
+            windows_stand_in_script(&executable);
+            install_unless(&executable, |_| false).unwrap();
+            let invoked = unit.join(invoked);
+            std::fs::hard_link(&executable, &invoked).unwrap();
+            let record_path = unit.join(LAUNCH_RECORD);
+            let written = std::fs::read(&record_path).unwrap();
+            for torn in [&b""[..], &[0; 108][..], &written[..9]] {
+                std::fs::write(&record_path, torn).unwrap();
+                let output = windows_launcher_output(&invoked);
+                assert!(
+                    output.status.success(),
+                    "{}, {torn:?}: {}",
+                    invoked.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "real");
+                assert_eq!(
+                    find_real(&invoked),
+                    Some(with_suffix(&executable, REAL_SUFFIX))
+                );
+            }
+            // Without its preserved script a torn record still says why.
+            std::fs::remove_file(with_suffix(&executable, REAL_SUFFIX)).unwrap();
+            std::fs::write(&record_path, b"").unwrap();
+            let output = windows_launcher_output(&invoked);
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("launch record is incomplete"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[cfg(unix)]

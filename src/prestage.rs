@@ -603,6 +603,9 @@ pub(crate) fn take(dest: &Path, blob: &str) -> bool {
     if intact && std::fs::rename(&staged, dest).is_ok() {
         let _ = std::fs::remove_file(&fingerprint);
         if let Ok(metadata) = std::fs::metadata(dest) {
+            // A staged copy of a large program: a copy by design, as the
+            // restore it stands in for would have counted it.
+            kache_store::opcounts::record_restore_copy_executable(metadata.len());
             kache_store::opcounts::record_copied(metadata.len());
         }
         return true;

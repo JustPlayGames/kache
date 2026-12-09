@@ -1,13 +1,21 @@
 //! Rustc can execute a proc macro re-exported by an ordinary rlib. Identify
 //! macro-free library chains from the artifacts Cargo actually passed to each
 //! producer. The proof lives next to the artifact and expires when it changes.
+//!
+//! The proof holds the artifact's file stamp and the digest of its bytes. The
+//! stamp is the quick check; its ctime also moves when only the link count
+//! does (Cargo's uplift of a root library, the store's hand-off dropping its
+//! link once the daemon stored the entry), so a stamp that no longer matches
+//! falls back to the bytes. Without that, a consumer compiled after such a
+//! link change counted as one that may run a macro, and hermetic mode never
+//! shared its package's build-script run again.
 use crate::args::RustcArgs;
 use kache_store::file_hash::FileFingerprint;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 fn marker(artifact: &Path) -> Option<PathBuf> {
-    let mut name = std::ffi::OsString::from(".kache-no-proc-macro-v1-");
+    let mut name = std::ffi::OsString::from(".kache-no-proc-macro-v2-");
     name.push(artifact.file_name()?);
     Some(artifact.with_file_name(name))
 }
@@ -18,6 +26,13 @@ fn fingerprint(artifact: &Path) -> Option<[u8; 32]> {
         return None;
     }
     Some(*blake3::hash(&serde_json::to_vec(&stamp).ok()?).as_bytes())
+}
+
+/// The digest of the artifact's bytes, for a proof whose stamp moved.
+fn content(artifact: &Path) -> Option<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(artifact).ok()?).ok()?;
+    Some(*hasher.finalize().as_bytes())
 }
 
 fn proven_library(path: &Path) -> bool {
@@ -31,8 +46,12 @@ fn proven_library(path: &Path) -> bool {
         return false;
     };
     let mut bytes = Vec::new();
-    file.take(33).read_to_end(&mut bytes).is_ok()
-        && fingerprint(path).is_some_and(|stamp| bytes == stamp)
+    if file.take(65).read_to_end(&mut bytes).is_err() || bytes.len() != 64 {
+        return false;
+    }
+    let (stamp, digest) = bytes.split_at(32);
+    fingerprint(path).is_some_and(|now| now == stamp)
+        || content(path).is_some_and(|now| now == digest)
 }
 
 pub(crate) fn proven(args: &RustcArgs) -> bool {
@@ -79,8 +98,11 @@ pub(crate) fn record(args: &RustcArgs) {
     for (kind, ext) in [("metadata", "rmeta"), ("link", "rlib")] {
         if args.emit.iter().any(|e| e == kind) {
             let path = dir.join(format!("lib{stem}.{ext}"));
-            if let (Some(stamp), Some(dest)) = (fingerprint(&path), marker(&path)) {
-                let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &stamp, false);
+            if let (Some(stamp), Some(digest), Some(dest)) =
+                (fingerprint(&path), content(&path), marker(&path))
+            {
+                let proof = [stamp, digest].concat();
+                let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &proof, false);
             }
         }
     }
@@ -120,6 +142,17 @@ mod tests {
         record(&args);
         assert!(proven_library(&lib));
         assert!(!proven_library(&meta));
+        // Cargo's uplift and the store's hand-off add and drop hard links to
+        // the artifact after its producer returns: its ctime moves, its bytes
+        // stay, so the proof must stay too.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let alias = dir.path().join("uplifted.rlib");
+        std::fs::hard_link(&lib, &alias).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        assert!(
+            proven_library(&lib),
+            "a link count change leaves the certified bytes as they were"
+        );
         args.emit = vec!["metadata".into()];
         record(&args);
         assert!(proven_library(&meta));

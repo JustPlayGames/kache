@@ -6,7 +6,9 @@ use common::{build_kache, hermetic_command, isolated_config_path, kache_binary, 
 
 fn write_config(cache: &Path, readonly: Option<&Path>) -> PathBuf {
     // These cases edit metadata as soon as compilation returns, so the entry
-    // must be committed here rather than queued for background publication.
+    // must be committed here rather than queued for background publication,
+    // and durable: the host's own daemon evicts a pending entry it can never
+    // flush, and a case's damage must stay for the job to meet.
     std::fs::create_dir_all(cache).unwrap();
     let path = isolated_config_path(cache);
     let quote = |path: &Path| toml::Value::String(path.to_string_lossy().into_owned());
@@ -16,7 +18,7 @@ fn write_config(cache: &Path, readonly: Option<&Path>) -> PathBuf {
     std::fs::write(
         &path,
         format!(
-            "[cache]\nlocal_only = true\nignore_env = true\ninput_predictions = false\ndaemon_publish = false\nlocal_store = {}\nruntime_dir = {}\n{fallback}",
+            "[cache]\nlocal_only = true\nignore_env = true\ninput_predictions = false\ndaemon_publish = false\ndeferred_durability = false\nlocal_store = {}\nruntime_dir = {}\n{fallback}",
             quote(cache), quote(cache),
         ),
     ).unwrap();

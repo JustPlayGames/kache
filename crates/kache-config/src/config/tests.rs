@@ -1279,6 +1279,25 @@ fn superseded_executable_cleanup_is_off_by_default() {
 }
 
 #[test]
+fn outdated_unit_cleanup_is_on_by_default_and_env_wins() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let _config = set_kache_config_for_test(&config_path);
+    let name = "KACHE_AUTO_CLEAN_OUTDATED_UNITS";
+    let _missing = NamedEnvGuard::remove(name);
+    assert!(Config::load().unwrap().auto_clean_outdated_units);
+    std::fs::write(&config_path, "[cache]\nauto_clean_outdated_units = false\n").unwrap();
+    assert!(!Config::load().unwrap().auto_clean_outdated_units);
+    let _env = NamedEnvGuard::set(name, "true");
+    assert!(Config::load().unwrap().auto_clean_outdated_units);
+    drop(_env);
+    std::fs::write(&config_path, "").unwrap();
+    let _off = NamedEnvGuard::set(name, "0");
+    assert!(!Config::load().unwrap().auto_clean_outdated_units);
+}
+
+#[test]
 fn memory_pressure_admission_is_on_by_default_and_obeys_env_precedence() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
@@ -1786,6 +1805,112 @@ fn disk_share_budget_floors_caps_and_rounds() {
     assert_eq!(disk_share_budget(Some(4 * 1024 * GIB)), 100 << 30);
     // Exactly at the cap: 500GiB * 20% = 100GiB.
     assert_eq!(disk_share_budget(Some(500 * GIB)), 100 << 30);
+}
+
+#[test]
+fn an_explicit_disk_share_keeps_the_floor_but_not_the_cap() {
+    const GIB: u64 = 1 << 30;
+    // 4TiB disk: 10% is 409.6GiB, nearest GiB 410GiB, past the default cap.
+    assert_eq!(
+        disk_share_budget_with(Some(4 * 1024 * GIB), Some(10)),
+        410 * GIB
+    );
+    // 200GiB disk: 2% is 4GiB, raised to the fork's 10GiB floor.
+    assert_eq!(disk_share_budget_with(Some(200 * GIB), Some(2)), 10 * GIB);
+    // 200GiB disk: 20% is exactly 40GiB.
+    assert_eq!(disk_share_budget_with(Some(200 * GIB), Some(20)), 40 * GIB);
+    assert_eq!(disk_share_budget_with(None, Some(10)), 50 * GIB);
+    assert_eq!(disk_share_budget_with(Some(0), Some(10)), 50 * GIB);
+    assert_eq!(
+        disk_share_budget_with(Some(4 * 1024 * GIB), None),
+        disk_share_budget(Some(4 * 1024 * GIB))
+    );
+    // No overflow on an absurd volume.
+    assert!(disk_share_budget_with(Some(u64::MAX), Some(90)) > 100 * GIB);
+}
+
+#[test]
+fn a_disk_share_is_a_whole_percent_from_one_to_ninety() {
+    assert_eq!(parse_max_share("10", "KACHE_MAX_SHARE"), Some(10));
+    assert_eq!(parse_max_share(" 10% ", "KACHE_MAX_SHARE"), Some(10));
+    assert_eq!(parse_max_share("1", "KACHE_MAX_SHARE"), Some(1));
+    assert_eq!(parse_max_share("90%", "KACHE_MAX_SHARE"), Some(90));
+    for bad in ["0", "91", "100%", "12.5", "-3", "ten", ""] {
+        assert_eq!(parse_max_share(bad, "KACHE_MAX_SHARE"), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn default_disk_share_note_names_the_cap_and_floor() {
+    assert_eq!(
+        disk_share_note(4 << 40),
+        "20% of 4.0 TiB, floor 10.0 GiB, cap 100.0 GiB"
+    );
+}
+
+#[test]
+fn describe_max_size_names_an_explicit_share_without_a_cap() {
+    const GIB: u64 = 1 << 30;
+    let disk = Some(4 * 1024 * GIB);
+    let derived = disk_share_budget_with(disk, Some(10));
+    assert_eq!(
+        describe_max_size_with(derived, disk, Some(10)),
+        "410.0 GiB (10% of 4.0 TiB, floor 10.0 GiB)"
+    );
+    assert_eq!(
+        describe_max_size_with(100 * GIB, disk, Some(10)),
+        ByteSize(100 * GIB).to_string()
+    );
+}
+
+#[test]
+fn load_reads_the_disk_share_and_an_explicit_size_still_wins() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[cache]\nlocal_max_share = \"20%\"\n[cache.volumes]\n\"/mnt/biglake\" = \"/mnt/biglake/kache-store\"\n",
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("store");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let _cfg = set_kache_config_for_test(&cfg_path);
+    let _cache = set_env_for_test("KACHE_CACHE_DIR", Some(cache_dir.as_os_str()));
+    let _max = set_env_for_test("KACHE_MAX_SIZE", None);
+    let _share = set_env_for_test("KACHE_MAX_SHARE", None);
+    let disk = kache_fs::volume::probe(&cache_dir).total_bytes;
+    let loaded = Config::load().unwrap();
+    assert_eq!(loaded.max_share, Some(20));
+    assert_eq!(loaded.max_size, disk_share_budget_with(disk, Some(20)));
+    let shard = loaded.for_volume_store(&loaded.volume_stores[0], |_| Some(200 << 30));
+    assert_eq!(
+        shard.max_size,
+        40 << 30,
+        "a shard takes the same share of its volume"
+    );
+
+    std::fs::write(&cfg_path, "[cache]\nlocal_max_share = 15\n").unwrap();
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(15),
+        "a bare number is a percent"
+    );
+    let _env = set_env_for_test("KACHE_MAX_SHARE", Some(std::ffi::OsStr::new("30")));
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(30),
+        "the environment wins"
+    );
+    let _explicit = set_env_for_test("KACHE_MAX_SIZE", Some(std::ffi::OsStr::new("2GiB")));
+    assert_eq!(Config::load().unwrap().max_size, 2 << 30);
+    drop(_explicit);
+    let _bad = set_env_for_test("KACHE_MAX_SHARE", Some(std::ffi::OsStr::new("150")));
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(15),
+        "an invalid share falls back to the file"
+    );
 }
 
 #[test]
@@ -3496,16 +3621,69 @@ fn shared_hardlink_restores_are_off_unless_switched_on() {
 
 #[test]
 fn probe_memos_live_under_the_configured_cache_dir() {
-    let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: the process-state lock serialises environment edits.
-    unsafe { std::env::set_var("KACHE_CACHE_DIR", dir.path()) };
-    let probes = probe_memo_dir();
-    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
-    assert_eq!(probes, dir.path().join("probes"));
-    let default = probe_memo_dir();
-    assert_eq!(default, default_cache_dir().join("probes"));
-    assert!(default.is_absolute());
+    let invocation = InvocationEnv::from_parts(
+        [
+            ("KACHE_HOST_CONFIG", ""),
+            ("KACHE_CONFIG", "missing-kache.toml"),
+        ],
+        Some(dir.path().to_path_buf()),
+        Some(dir.path().to_path_buf()),
+        dir.path().to_path_buf(),
+    );
+    let mut overridden = invocation.clone();
+    overridden.set("KACHE_CACHE_DIR", "compiler-cache");
+    assert_eq!(
+        probe_memo_dir_for(&overridden).unwrap(),
+        dir.path().join("compiler-cache/probes")
+    );
+    assert_eq!(
+        probe_memo_dir_for(&invocation).unwrap(),
+        default_cache_dir_for(&invocation).join("probes")
+    );
+}
+
+#[test]
+fn process_probe_memo_dir_respects_config_and_trust_domain() {
+    const CHILD: &str = "KACHE_TEST_PROCESS_PROBE_MEMO_DIR";
+    if std::env::var_os(CHILD).is_some() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(probe_memo_dir(), current.join("store/build/probes"));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    #[cfg(unix)]
+    let work = {
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        alias
+    };
+    let config = dir.path().join("kache.toml");
+    std::fs::write(
+        &config,
+        "[cache]\nlocal_store = 'store'\nignore_env = true\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "config::tests::process_probe_memo_dir_respects_config_and_trust_domain",
+        ])
+        .current_dir(work)
+        .env("KACHE_CONFIG", config)
+        .env("KACHE_HOST_CONFIG", "")
+        .env("KACHE_TRUST_DOMAIN", "build")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
 }
 
 #[test]
@@ -3559,6 +3737,8 @@ fn test_file_config_roundtrip() {
             input_prediction_retention_days: None,
             auto_clean_adaptive_idle_hours: None,
             auto_clean_superseded_executables: None,
+            auto_clean_outdated_units: None,
+            local_max_share: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
@@ -4344,6 +4524,8 @@ fn test_config_store_dir() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4461,6 +4643,8 @@ fn test_config_index_db_path() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4574,6 +4758,8 @@ fn test_config_event_log_path() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4754,6 +4940,8 @@ fn test_config_socket_path() {
         input_prediction_retention_days: 30,
         auto_clean_adaptive_idle_hours: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -5609,6 +5797,8 @@ fn test_save_and_load_file_config() {
             input_prediction_retention_days: None,
             auto_clean_adaptive_idle_hours: None,
             auto_clean_superseded_executables: None,
+            auto_clean_outdated_units: None,
+            local_max_share: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
