@@ -14,7 +14,7 @@
 //! `/src` inside `crates/a/src/lib.rs`; binding the key costs such a unit
 //! only its sharing with other checkouts.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::args::RustcArgs;
@@ -272,6 +272,13 @@ fn spellings(path: &Path) -> Vec<Vec<u8>> {
 }
 
 /// Whether the file at `path` names the checkout, read in chunks.
+///
+/// For `ar` archives (`.rlib`, `.a`, `.lib`), the `//` extended-filename table
+/// is skipped: archive tools such as MSVC `lib.exe` record absolute input
+/// object paths there (including preassembled objects shipped inside a crate's
+/// source tree), and no linker or program reads member names from `//` at run
+/// time. Every other member (`lib.rmeta`, object files, symbol tables) is
+/// scanned in full; malformed archives fall back to scanning the whole file.
 fn file_names_checkout(
     path: &Path,
     checkout: &[Vec<u8>],
@@ -281,32 +288,209 @@ fn file_names_checkout(
     if longest == 0 {
         return Ok(false);
     }
-    reader_names_checkout(
-        std::fs::File::open(path)?,
-        checkout,
-        target,
-        longest.saturating_add(PATH_TAIL),
-    )
+    let tail = longest.saturating_add(PATH_TAIL);
+    let mut file = std::fs::File::open(path)?;
+    if let Some(found) = archive_names_checkout(&mut file, checkout, target, tail)? {
+        return Ok(found);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    if !reader_names_checkout(&mut file, checkout, target, tail)? {
+        return Ok(false);
+    }
+    // Slow path (a raw byte match was found): for a standalone COFF object,
+    // ignore paths that only appear in CodeView build/debug sections
+    // (`.debug$S`, `.debug$T`, `.chks64`).
+    let file_len = file.metadata()?.len();
+    if let Some(code_hit) =
+        coff_object_range_names_checkout(&mut file, 0, file_len, checkout, target)?
+    {
+        return Ok(code_hit);
+    }
+    Ok(true)
+}
+
+/// Upper bound on a single COFF object buffered into memory for debug-section
+/// filtering on the slow path when a raw byte match was already found.
+const MAX_COFF_OBJECT_BYTES: u64 = 64 << 20;
+
+/// Checks whether a COFF object stored in `file[start..start+size]` names the
+/// checkout outside CodeView debug/build sections. Returns `Ok(None)` if the
+/// range is too large or is not a COFF object parsed in full.
+fn coff_object_range_names_checkout(
+    file: &mut std::fs::File,
+    start: u64,
+    size: u64,
+    checkout: &[Vec<u8>],
+    target: &[Vec<u8>],
+) -> std::io::Result<Option<bool>> {
+    if !(20..=MAX_COFF_OBJECT_BYTES).contains(&size) {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; size as usize];
+    read_exact_retry(file, &mut bytes)?;
+    Ok(crate::coff_archive::object_code_matches(&bytes, |slice| {
+        names_checkout(slice, checkout, target, true, 0)
+    }))
+}
+
+/// Scans an `ar` archive member by member while skipping its single `//`
+/// extended-filename table. Returns `Ok(None)` if `file` is not a valid `ar`
+/// archive, so the caller falls back to scanning the raw file.
+fn archive_names_checkout(
+    file: &mut std::fs::File,
+    checkout: &[Vec<u8>],
+    target: &[Vec<u8>],
+    tail: usize,
+) -> std::io::Result<Option<bool>> {
+    const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+    const AR_HEADER: u64 = 60;
+
+    let file_len = file.metadata()?.len();
+    if file_len < AR_MAGIC.len() as u64 {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 8];
+    if read_exact_retry(&mut *file, &mut magic).is_err() || &magic != AR_MAGIC {
+        return Ok(None);
+    }
+
+    let mut offset: u64 = AR_MAGIC.len() as u64;
+    let mut seen_long_names = false;
+    let mut seen_regular = false;
+    let mut window: Vec<u8> = Vec::with_capacity(CHUNK.min(file_len as usize).saturating_add(tail));
+
+    while offset < file_len {
+        if file_len - offset < AR_HEADER {
+            return Ok(None);
+        }
+        let mut header = [0u8; 60];
+        if read_exact_retry(&mut *file, &mut header).is_err() {
+            return Ok(None);
+        }
+        if &header[58..60] != b"`\n" {
+            return Ok(None);
+        }
+        let Some(size) = parse_ar_decimal(&header[48..58]) else {
+            return Ok(None);
+        };
+        let Some(data_end) = offset
+            .checked_add(AR_HEADER)
+            .and_then(|start| start.checked_add(size))
+        else {
+            return Ok(None);
+        };
+        if data_end > file_len {
+            return Ok(None);
+        }
+        let pad = size & 1;
+        let next = if data_end == file_len {
+            data_end
+        } else {
+            let Some(next) = data_end.checked_add(pad) else {
+                return Ok(None);
+            };
+            if next > file_len {
+                return Ok(None);
+            }
+            next
+        };
+        let Ok(name_str) = std::str::from_utf8(&header[..16]) else {
+            return Ok(None);
+        };
+        let name = name_str.trim_end_matches(' ');
+
+        if name == "//" {
+            if seen_regular || seen_long_names {
+                return Ok(None);
+            }
+            seen_long_names = true;
+            file.seek(SeekFrom::Start(next))?;
+        } else {
+            if name != "/" && name != "/SYM64/" {
+                seen_regular = true;
+            }
+            if reader_names_checkout_into(
+                (&mut *file).take(size),
+                checkout,
+                target,
+                tail,
+                &mut window,
+            )? {
+                let data_start = offset + AR_HEADER;
+                if coff_object_range_names_checkout(file, data_start, size, checkout, target)?
+                    != Some(false)
+                {
+                    return Ok(Some(true));
+                }
+                file.seek(SeekFrom::Start(next))?;
+            } else if next != data_end {
+                file.seek(SeekFrom::Start(next))?;
+            }
+        }
+        offset = next;
+    }
+
+    if !seen_regular {
+        return Ok(None);
+    }
+    Ok(Some(false))
+}
+
+fn read_exact_retry(mut reader: impl Read, mut buf: &mut [u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected eof",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn parse_ar_decimal(field: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(field).ok()?.trim_end_matches(' ');
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// [`file_names_checkout`] over any reader, keeping `tail` bytes between
 /// chunks.
 fn reader_names_checkout(
-    mut file: impl Read,
+    file: impl Read,
     checkout: &[Vec<u8>],
     target: &[Vec<u8>],
     tail: usize,
 ) -> std::io::Result<bool> {
     let mut window: Vec<u8> = Vec::with_capacity(CHUNK + tail);
+    reader_names_checkout_into(file, checkout, target, tail, &mut window)
+}
+
+fn reader_names_checkout_into(
+    mut file: impl Read,
+    checkout: &[Vec<u8>],
+    target: &[Vec<u8>],
+    tail: usize,
+    window: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    window.clear();
     loop {
         // `read_to_end` retries an interrupted read.
-        let read = (&mut file).take(CHUNK as u64).read_to_end(&mut window)?;
+        let read = (&mut file).take(CHUNK as u64).read_to_end(window)?;
         let complete = read < CHUNK;
         debug_assert!(
             complete || read > 0,
             "a chunk that is not the last reads bytes"
         );
-        if names_checkout(&window, checkout, target, complete, tail) {
+        if names_checkout(window, checkout, target, complete, tail) {
             return Ok(true);
         }
         if complete {
@@ -808,5 +992,99 @@ mod tests {
             false,
             0
         ));
+    }
+
+    fn ar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for &(name, data) in members {
+            let header = format!("{name:<16}0           0     0     100644  {:<10}`\n", data.len());
+            assert_eq!(header.len(), 60);
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(data);
+            if data.len() & 1 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ar_long_filename_table_is_skipped_while_members_are_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = vec![b"C:\\registry\\pkg-1.0".to_vec()];
+        let target = vec![b"C:\\work\\target".to_vec()];
+
+        // Preassembled object path recorded in the archive's `//` long-name table
+        // (as MSVC `lib.exe` writes for ring's `pregenerated\*-nasm.o`), with clean
+        // `lib.rmeta` and object members: allowed.
+        let clean = dir.path().join("clean.rlib");
+        std::fs::write(
+            &clean,
+            ar_archive(&[
+                ("/", b"\x00\x00\x00\x00"),
+                ("/", b"\x00\x00\x00\x00"),
+                (
+                    "//",
+                    b"C:\\registry\\pkg-1.0\\pregenerated\\sha256-nasm.o/\nC:\\work\\target\\debug\\build\\pkg\\out\\a.o/\n",
+                ),
+                ("lib.rmeta/", b"/kache/.cargo/registry/pkg-1.0/src/lib.rs"),
+                ("/0", b"clean object payload\x00C:\\work\\target\\debug\\build\\pkg\\out\\a.o\x00"),
+            ]),
+        )
+        .unwrap();
+        assert!(!file_names_checkout(&clean, &checkout, &target).unwrap());
+
+        // A checkout path inside a regular member (`lib.rmeta` or object) is still caught,
+        // even when `//` is also present.
+        let embedded = dir.path().join("embedded.rlib");
+        std::fs::write(
+            &embedded,
+            ar_archive(&[
+                ("//", b"C:\\registry\\pkg-1.0\\pregenerated\\a.o/\n"),
+                ("lib.rmeta/", b"ok"),
+                ("/0", b"const P = \"C:\\registry\\pkg-1.0\\assets\""),
+            ]),
+        )
+        .unwrap();
+        assert!(file_names_checkout(&embedded, &checkout, &target).unwrap());
+
+        // Malformed archives (a second `//` member, `//` after a regular member, or
+        // truncation) fail closed by falling back to a raw scan of the file.
+        let dup_long = dir.path().join("dup.rlib");
+        std::fs::write(
+            &dup_long,
+            ar_archive(&[
+                ("//", b"clean/\n"),
+                ("lib.rmeta/", b"ok"),
+                ("//", b"C:\\registry\\pkg-1.0\\secret"),
+            ]),
+        )
+        .unwrap();
+        assert!(file_names_checkout(&dup_long, &checkout, &target).unwrap());
+
+        let mut truncated = ar_archive(&[
+            ("//", b"C:\\registry\\pkg-1.0\\pregenerated\\a.o/\n"),
+            ("lib.rmeta/", b"0123456789"),
+        ]);
+        truncated.truncate(truncated.len() - 3);
+        let trunc_path = dir.path().join("truncated.rlib");
+        std::fs::write(&trunc_path, &truncated).unwrap();
+        assert!(file_names_checkout(&trunc_path, &checkout, &target).unwrap());
+    }
+
+    #[test]
+    fn coff_debug_records_inside_archive_do_not_trigger_embedded_checkout() {
+        const Z7_SHORT: &[u8] = include_bytes!("coff_archive/fixtures/gen-z7-short.lib");
+        const Z7_DIR: &[u8] = br"C:\Users\User\ko2\tF";
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gen-z7-short.lib");
+        std::fs::write(&path, Z7_SHORT).unwrap();
+
+        // Sanity check: the raw archive bytes really do contain Z7_DIR outside target/.
+        assert!(names_checkout(Z7_SHORT, &[Z7_DIR.to_vec()], &[], true, 0));
+        // With archive `//` + COFF `.debug$S`/`.debug$T` filtering, the clean `-Z7`
+        // archive does not trigger an embedded-checkout decline.
+        assert!(!file_names_checkout(&path, &[Z7_DIR.to_vec()], &[]).unwrap());
     }
 }
