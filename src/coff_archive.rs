@@ -191,6 +191,119 @@ pub(crate) fn spells_dir_only_in_build_records(bytes: &[u8], dir: &[u8]) -> bool
     read.is_some() && !hash.2
 }
 
+/// Parses a COFF object in full and tests `matches` on every byte slice that
+/// can reach a linked program's runtime data or symbols (non-debug section
+/// contents, section names, symbol names, and non-derived auxiliary records),
+/// skipping `.debug$S`, `.debug$T`, and `.chks64` build/debug records.
+///
+/// Returns `None` if `data` is not a COFF object this module parses in full.
+pub(crate) fn object_code_matches(
+    data: &[u8],
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> Option<bool> {
+    let machine = u16_le(data, 0)?;
+    if !matches!(machine, 0x8664 | 0x014c | 0xaa64) {
+        return None;
+    }
+    let sections = u16_le(data, 2)? as usize;
+    let symbol_table = u32_le(data, 8)? as usize;
+    let symbols = u32_le(data, 12)? as usize;
+    if u16_le(data, 16)? != 0 {
+        return None;
+    }
+    let strings_at = symbol_table.checked_add(symbols.checked_mul(18)?)?;
+    let strings: &[u8] = if symbols == 0 && symbol_table == 0 {
+        &[]
+    } else {
+        let size = u32_le(data, strings_at)? as usize;
+        data.get(strings_at..strings_at.checked_add(size.max(4))?)?
+    };
+    let string = |offset: usize| -> Option<&[u8]> {
+        let rest = strings.get(offset..)?;
+        Some(&rest[..rest.iter().position(|&b| b == 0)?])
+    };
+    let mut kinds = Vec::with_capacity(sections);
+    let mut found = false;
+    for index in 0..sections {
+        let header = data.get(20 + 40 * index..20 + 40 * (index + 1))?;
+        let short = &header[..8];
+        let name = match short.strip_prefix(b"/") {
+            Some(digits) => string(decimal(
+                &digits[..digits.iter().position(|&b| b == 0).unwrap_or(digits.len())],
+            )?)?,
+            None => &short[..short.iter().position(|&b| b == 0).unwrap_or(8)],
+        };
+        let raw_size = u32_le(header, 16)? as usize;
+        let raw_at = u32_le(header, 20)? as usize;
+        let relocations_at = u32_le(header, 24)? as usize;
+        let relocation_count = u16_le(header, 32)? as usize;
+        let flags = u32_le(header, 36)?;
+        if flags & IMAGE_SCN_LNK_NRELOC_OVFL != 0 {
+            return None;
+        }
+        let contents = if raw_size == 0 || flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
+            &[][..]
+        } else {
+            data.get(raw_at..raw_at.checked_add(raw_size)?)?
+        };
+        let _relocations = data
+            .get(relocations_at..relocations_at.checked_add(relocation_count.checked_mul(10)?)?)?;
+        let kind = match name {
+            b".debug$S" => {
+                if !contents.is_empty() && u32_le(contents, 0)? != CV_SIGNATURE_C13 {
+                    return None;
+                }
+                Kind::Symbols
+            }
+            b".debug$T" => {
+                if relocation_count != 0 {
+                    return None;
+                }
+                if !contents.is_empty() && u32_le(contents, 0)? != CV_SIGNATURE_C13 {
+                    return None;
+                }
+                Kind::Types
+            }
+            b".chks64" => Kind::Checksums,
+            name if name.starts_with(b".debug$") => return None,
+            _ => Kind::Plain,
+        };
+        found |= matches(name);
+        if kind == Kind::Plain {
+            found |= matches(contents);
+        }
+        kinds.push(kind);
+    }
+    let mut index = 0;
+    while index < symbols {
+        let record = data.get(symbol_table + 18 * index..symbol_table + 18 * (index + 1))?;
+        let name = if record[..4] == [0; 4] {
+            string(u32_le(record, 4)? as usize)?
+        } else {
+            &record[..record[..8].iter().position(|&b| b == 0).unwrap_or(8)]
+        };
+        let value = u32_le(record, 8)?;
+        let section = i16::from_le_bytes([record[12], record[13]]);
+        let class = record[16];
+        let aux = record[17] as usize;
+        found |= matches(name);
+        let aux_records =
+            data.get(symbol_table + 18 * (index + 1)..symbol_table + 18 * (index + 1 + aux))?;
+        let derived = class == IMAGE_SYM_CLASS_STATIC
+            && aux == 1
+            && value == 0
+            && section > 0
+            && kinds
+                .get(section as usize - 1)
+                .is_some_and(|kind| *kind != Kind::Plain);
+        if !derived {
+            found |= matches(aux_records);
+        }
+        index += 1 + aux;
+    }
+    Some(found)
+}
+
 /// `bytes` with each occurrence of `dir` cut out, the pieces joined by NUL.
 pub(crate) fn without_dir(bytes: &[u8], dir: &[u8]) -> Vec<u8> {
     pieces(bytes, dir).join(&0u8)
