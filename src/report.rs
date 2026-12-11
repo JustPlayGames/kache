@@ -102,6 +102,13 @@ pub(crate) fn last_housekeeping_run(cache_dir: &Path) -> Option<std::time::Syste
     kache_protocol::time::parse_rfc3339(&stats.last_run).map(std::time::SystemTime::from)
 }
 
+/// When the last GC run of any kind on the store ended (`gc_stats.json`),
+/// or `None` without a record.
+pub(crate) fn last_gc_run(cache_dir: &Path) -> Option<std::time::SystemTime> {
+    let stats = read_gc_stats(cache_dir)?;
+    kache_protocol::time::parse_rfc3339(&stats.last_run).map(std::time::SystemTime::from)
+}
+
 fn read_stats_file(path: &Path) -> Option<GcStatsPersisted> {
     let content = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&content) {

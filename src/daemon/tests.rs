@@ -21092,12 +21092,33 @@ fn a_seeding_hands_its_memo_rows_over_rather_than_waiting_for_the_index() {
 /// STARTUP_GC_DELAY, as its periodic one, and then sweeps; one that has run
 /// that long sweeps on the hint (lane KACHE-W21: tasty.56 swept 670 GB seven
 /// seconds after its start, while the builds it restarted under stored).
+/// Unless the store's sweeps are starved: one that no GC swept for
+/// SWEEP_STARVED_AFTER is swept on the hint, however young the daemon (a job
+/// that ran a daemon for a minute or two per build never swept its store,
+/// which grew to 1.9 TB under a 30 GiB limit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_daemon_defers_a_hinted_sweep_to_the_end_of_its_startup_delay() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(dir.path());
     config.max_size = 100;
     let store = Store::open(&config).unwrap();
+    let swept_at = |ago: Duration| {
+        crate::report::record_gc_run(
+            &config,
+            "daemon",
+            crate::store::SweepOrigin::Automatic,
+            &crate::store::GcStats::default(),
+        )
+        .unwrap();
+        let path = dir.path().join(crate::report::GC_STATS_FILE);
+        let mut stats: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).unwrap();
+        stats["last_run"] = kache_protocol::time::rfc3339(at).into();
+        std::fs::write(&path, serde_json::to_vec(&stats).unwrap()).unwrap();
+    };
+    // A store its daemons keep swept.
+    swept_at(Duration::from_secs(60));
     // The entry first, then the daemon's age: a put under a slow disk
     // (two fsyncs, seconds on a loaded machine) must not eat into the
     // delay the test gives it.
@@ -21135,6 +21156,13 @@ async fn a_fresh_daemon_defers_a_hinted_sweep_to_the_end_of_its_startup_delay() 
 
     let (gone, after, _) = swept(STARTUP_GC_DELAY, "settled").await;
     assert!(gone && after < Duration::from_secs(5), "{after:?}");
+
+    swept_at(SWEEP_STARVED_AFTER + Duration::from_secs(60));
+    let (gone, after, _) = swept(Duration::ZERO, "starved").await;
+    assert!(
+        gone && after < Duration::from_secs(5),
+        "a store no GC swept for {SWEEP_STARVED_AFTER:?} is swept at once: {after:?}"
+    );
 }
 
 /// KACHE-W22/W23: the daemon takes the adoptions concurrent builds hand

@@ -7780,11 +7780,18 @@ impl Daemon {
     }
 
     /// When a size sweep a hint asks for may start: `None` (now) once the
-    /// daemon has run [`STARTUP_GC_DELAY`] or while a store's disk runs low,
-    /// else the end of that delay.
+    /// daemon has run [`STARTUP_GC_DELAY`], while a store's disk runs low,
+    /// or when the store's sweeps are starved ([`sweeps_starved`]), else the
+    /// end of that delay.
     fn startup_sweep_deadline(&self) -> Option<Instant> {
         let deadline = self.started + STARTUP_GC_DELAY;
-        (Instant::now() < deadline && !self.any_store_low_on_disk()).then_some(deadline)
+        (Instant::now() < deadline
+            && !self.any_store_low_on_disk()
+            && !sweeps_starved(
+                crate::report::last_gc_run(&self.config.cache_dir),
+                std::time::SystemTime::now(),
+            ))
+        .then_some(deadline)
     }
 
     /// A delegated compiler already resolved its cache policy. Keep that
@@ -9882,6 +9889,27 @@ fn spawn_free_space_watch(daemon: Arc<Daemon>, period: Duration) -> tokio::task:
 /// a sweep then holds the index's write lock while they store, and their
 /// stores give up as "database is locked".
 const STARTUP_GC_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// How long a store over its trigger may go without a sweep before a hinted
+/// one no longer waits out [`STARTUP_GC_DELAY`]: the longest the backoff
+/// holds off a sweep of a store that stays over budget.
+const SWEEP_STARVED_AFTER: Duration = Duration::from_secs(2 * 3600);
+
+/// Whether a store's sweeps are starved: no GC run recorded on it
+/// ([`crate::report::last_gc_run`]) within [`SWEEP_STARVED_AFTER`] of
+/// `now`, or none at all. The startup delay exists for a daemon restarted
+/// while builds wait on it, whose store its predecessor kept swept; a
+/// daemon that is always young never ends it. A job that starts a daemon
+/// for its builds and stops it a minute or two later sent every hint into
+/// the delay, and its store grew to 1.9 TB with a 30 GiB limit. The
+/// backoff ([`crate::wrapper::auto_gc_sweep_due`]) still applies to the
+/// sweep the hint then starts. A record from the future (a clock step)
+/// counts as none.
+fn sweeps_starved(last_run: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    last_run
+        .and_then(|last| now.duration_since(last).ok())
+        .is_none_or(|since| since >= SWEEP_STARVED_AFTER)
+}
 
 /// When a started daemon first sweeps: when the last sweep that did
 /// housekeeping, by any daemon on this store or `kache gc`, is
