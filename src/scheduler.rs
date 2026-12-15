@@ -13,8 +13,8 @@
 //! locks held sleeps until one is released, instead of scanning the pool at
 //! [`POLL_INTERVAL`].
 //!
-//! The permit pool size is [`default_pool_size`]:
-//! `std::thread::available_parallelism()`, with a floor of 1. Unmeasured
+//! The permit pool size is [`default_pool_size`]: the machine's
+//! [`logical_processors`], with a floor of 1. Unmeasured
 //! compiles occupy [`UNMEASURED_COMPILE_WEIGHT`] slots; unmeasured
 //! invocations that run the system linker occupy [`UNMEASURED_LINK_WEIGHT`]. After a real compile,
 //! wrappers record the child's peak RSS by crate name (on Windows, the peak
@@ -313,14 +313,37 @@ fn acquire_within(path: &Path, timeout: Duration, poll: Duration) -> Result<Opti
     }
 }
 
-/// Number of permit slots.
+/// Logical processors across every active processor group.
 ///
-/// Defaults to `std::thread::available_parallelism()`, with a floor of 1
-/// when the OS cannot report it.
+/// On Windows, `std::thread::available_parallelism()` counts only the
+/// calling thread's processor group, at most 64: a 192-thread machine (three
+/// groups of 64) ran a pool of 64 permits, and with ~50 compiles at once a
+/// wrapper's permit wait reached p90 24 s and p99 87 s (7.1 h of waits in a
+/// 45-minute window) while about 20 of its 192 threads were busy. Windows 11
+/// schedules a process's threads across every group, so the pool counts
+/// them all (`GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`). Elsewhere
+/// `available_parallelism` stays, so Linux CPU affinity and cgroup quotas
+/// still bound it. A floor of 1 when the OS cannot report it.
+pub fn logical_processors() -> usize {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetActiveProcessorCount takes a group number by value and
+        // touches no memory of ours; 0 means the call failed.
+        let count = unsafe {
+            windows_sys::Win32::System::Threading::GetActiveProcessorCount(
+                windows_sys::Win32::System::Threading::ALL_PROCESSOR_GROUPS,
+            )
+        };
+        if count > 0 {
+            return count as usize;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Number of permit slots: [`logical_processors`], with a floor of 1.
 pub fn default_pool_size() -> u32 {
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1);
+    let available = u32::try_from(logical_processors()).unwrap_or(u32::MAX).max(1);
     if tracing::enabled!(tracing::Level::DEBUG) {
         ResourceSnapshot::discover().trace_diagnostics(available);
     }
@@ -4072,12 +4095,32 @@ mod tests {
     }
 
     #[test]
-    fn default_pool_size_follows_available_parallelism() {
-        let expected = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1);
+    fn default_pool_size_follows_logical_processors() {
+        let expected = logical_processors() as u32;
         assert_eq!(default_pool_size(), expected);
         assert!(expected >= 1);
+    }
+
+    /// The pool counts every processor group: never fewer than the calling
+    /// group's threads, and on Windows exactly what the OS reports for all
+    /// groups (a 192-thread machine has three groups of 64, and
+    /// `available_parallelism` reports 64 there).
+    #[test]
+    fn logical_processors_count_every_processor_group() {
+        let group = std::thread::available_parallelism().map_or(1, usize::from);
+        assert!(logical_processors() >= group);
+        #[cfg(windows)]
+        {
+            // SAFETY: as in `logical_processors`.
+            let all = unsafe {
+                windows_sys::Win32::System::Threading::GetActiveProcessorCount(
+                    windows_sys::Win32::System::Threading::ALL_PROCESSOR_GROUPS,
+                )
+            };
+            assert_eq!(logical_processors(), all as usize);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(logical_processors(), group);
     }
 
     #[test]

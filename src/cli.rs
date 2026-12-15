@@ -487,9 +487,7 @@ pub(crate) fn record_session(config: &Config, report: &crate::report::BuildRepor
     let written = crate::otel::sample_load_averages(&mut loads);
     let machine = crate::report::SessionMachine {
         load_1m: crate::otel::one_minute_load(written, loads[0]),
-        cpus: std::thread::available_parallelism()
-            .ok()
-            .and_then(|n| u32::try_from(n.get()).ok()),
+        cpus: u32::try_from(crate::scheduler::logical_processors()).ok(),
         index_bytes: index_file_bytes(config),
         store_max: config.max_size,
     };

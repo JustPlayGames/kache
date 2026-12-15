@@ -9,7 +9,7 @@ pub(super) struct DaemonCapacity {
 
 impl DaemonCapacity {
     pub fn discover(configured: Option<usize>) -> Self {
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let cpus = crate::scheduler::logical_processors();
         Self::for_resources(configured, cpus, open_file_limit())
     }
 
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn discovery_uses_the_process_cpu_and_file_limits() {
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let cpus = crate::scheduler::logical_processors();
         assert_eq!(
             DaemonCapacity::discover(None),
             DaemonCapacity::for_resources(None, cpus, open_file_limit())
