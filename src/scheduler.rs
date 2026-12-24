@@ -17,19 +17,21 @@
 //! `std::thread::available_parallelism()`, with a floor of 1. Unmeasured
 //! compiles occupy [`UNMEASURED_COMPILE_WEIGHT`] slots; unmeasured
 //! invocations that run the system linker occupy [`UNMEASURED_LINK_WEIGHT`]. After a real compile,
-//! wrappers record the child's peak RSS by crate name (on Windows, the peak
-//! memory of the job holding the compiler); later invocations of that crate
-//! occupy `ceil(rss / slot)` slots, clamped to the pool, a slot being the
+//! wrappers record the child's peak RSS by crate name and kind of compile
+//! ([`Unit`]; on Windows, the peak memory of the job holding the compiler);
+//! later compiles of that kind occupy `ceil(rss / slot)` slots, clamped to the pool, a slot being the
 //! machine's memory shared across the pool and never less than 512 MiB.
 //!
 //! Before it takes slots, a compile passes the memory gate (see
-//! [`pressure`]): the memory available now, less what compiles admitted in
-//! the last [`ADMISSION_RAMP`] are still expected to take and less its own
-//! expected peak (its measured RSS, else [`UNMEASURED_COMPILE_BYTES`] or
-//! [`UNMEASURED_LINK_BYTES`]), must stay above a reserve, unless no other
-//! compile holds a slot. Running compiles record their expected peak under
-//! `scheduler/admitted/` for that. On Linux the available memory is bounded
-//! by the cgroup's limit.
+//! [`pressure`]): the memory available now, less what the compiles that run
+//! are still expected to take and less its own expected peak (its measured
+//! RSS, else [`UNMEASURED_COMPILE_BYTES`] or [`UNMEASURED_LINK_BYTES`]),
+//! must stay above a reserve, unless no other compile runs. Every running
+//! compile is recorded for that ([`admission`]), one that runs without a
+//! permit too: an executable the cache leaves alone, and a compile whose
+//! wait ran out. Compiles the gate holds back go on in the order of
+//! [`memory_line`]. On Linux the available memory is bounded by the
+//! cgroup's limit.
 //!
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
@@ -57,7 +59,9 @@
 //! is covered by the test's slots and takes none of its own; see
 //! [`lease_covers`].
 
+mod admission;
 mod budget;
+mod memory_line;
 mod permit_wait;
 pub(crate) mod pressure;
 mod priority;
@@ -74,6 +78,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::store::StoreLock;
+use admission::Admission;
+pub(crate) use admission::note_child;
+use memory_line::MemoryGate;
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -108,16 +115,6 @@ pub const UNMEASURED_COMPILE_BYTES: u64 = 512 * 1024 * 1024;
 /// The peak memory the gate expects of an unmeasured invocation that runs
 /// the system linker.
 pub const UNMEASURED_LINK_BYTES: u64 = 1024 * 1024 * 1024;
-/// How long an admitted compile's expected peak counts against the memory
-/// the gate sees as available, falling linearly to nothing: a compile takes
-/// its memory over seconds, so a burst of admissions would otherwise all
-/// see the memory the first ones are about to take.
-pub(crate) const ADMISSION_RAMP: Duration = Duration::from_secs(60);
-/// An admission record this old belongs to a compile that died (or one that
-/// long ago stopped counting): whoever reads it removes it.
-const ADMISSION_STALE: Duration = Duration::from_secs(600);
-/// How often a compile the memory gate holds back looks again.
-const GATE_POLL: Duration = Duration::from_millis(100);
 /// The least RSS one permit slot stands for once a crate has been measured.
 /// A slot is the machine's memory shared across the pool, never less than
 /// this (see [`slot_bytes`]).
@@ -390,6 +387,84 @@ impl FlightIdentity {
     }
 }
 
+/// What a peak memory is measured for: a crate, and the kind of compile where
+/// one is known. A crate's check, its library, its tests and a lint of it
+/// differ several times over in what they take, so one figure per crate, left
+/// by whichever ended last, said little about the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit<'a> {
+    crate_name: &'a str,
+    kind: Option<String>,
+}
+
+impl<'a> Unit<'a> {
+    /// A compile of `crate_name` whose peak is kept for `kind`
+    /// ([`crate::args::RustcArgs::compile_kind`]).
+    pub fn new(crate_name: &'a str, kind: String) -> Self {
+        Self {
+            crate_name,
+            kind: Some(kind),
+        }
+    }
+
+    fn key(&self) -> Option<String> {
+        let kind = self.kind.as_ref()?;
+        Some(format!("{}\0{kind}", self.crate_name))
+    }
+}
+
+impl<'a> From<&'a str> for Unit<'a> {
+    fn from(crate_name: &'a str) -> Self {
+        Self {
+            crate_name,
+            kind: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for Unit<'a> {
+    fn from(crate_name: &'a String) -> Self {
+        Self::from(crate_name.as_str())
+    }
+}
+
+/// The peak recorded for a [`Unit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Peak {
+    bytes: u64,
+    /// Whether it is the unit's own. Until a kind has been measured, the
+    /// crate's last peak of any kind stands in for it.
+    measured: bool,
+}
+
+fn read_peak(weights_dir: &Path, unit: &Unit<'_>) -> Option<Peak> {
+    let own = |key: &str| {
+        read_weight(weights_dir, key).map(|bytes| Peak {
+            bytes,
+            measured: true,
+        })
+    };
+    match unit.key() {
+        Some(key) => own(&key).or_else(|| {
+            read_weight(weights_dir, unit.crate_name).map(|bytes| Peak {
+                bytes,
+                measured: false,
+            })
+        }),
+        None => own(unit.crate_name),
+    }
+}
+
+/// Record `bytes` as the peak of `unit`. A compile that failed may have
+/// stopped anywhere, so it only ever raises the figure.
+fn write_peak(weights_dir: &Path, unit: &Unit<'_>, bytes: u64, succeeded: bool) {
+    for key in unit.key().into_iter().chain([unit.crate_name.to_owned()]) {
+        if succeeded || read_weight(weights_dir, &key).is_none_or(|known| bytes > known) {
+            let _ = write_weight(weights_dir, &key, bytes);
+        }
+    }
+}
+
 /// Outcome of [`begin_miss`]. Returned once per miss and matched at once, so
 /// a large guard (Windows' lock handles) costs a move, not memory held.
 #[allow(clippy::large_enum_variant)]
@@ -420,114 +495,6 @@ struct Permit {
     _admission: Option<Admission>,
 }
 
-/// A compile's expected peak, recorded under `scheduler/admitted/` while it
-/// runs so that other compiles' memory gate counts it ([`pending_bytes`]).
-/// The file's name carries the bytes, then the pid and a counter, then
-/// `-m` when the peak was measured ([`unmeasured_running`]); its age, how
-/// much of the bytes still counts. Removed on drop.
-struct Admission {
-    path: PathBuf,
-}
-
-impl Admission {
-    fn record(root: &Path, expected: u64, measured: bool) -> Option<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = admitted_dir(root);
-        fs::create_dir_all(&dir).ok()?;
-        for _ in 0..4 {
-            let name = format!(
-                "{expected}-{}-{}{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-                if measured { MEASURED_SUFFIX } else { "" }
-            );
-            let path = dir.join(name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Some(Self { path }),
-                // A dead process's record under a reused pid.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return None,
-            }
-        }
-        None
-    }
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn admitted_dir(root: &Path) -> PathBuf {
-    root.join("admitted")
-}
-
-/// Ends the record of a compile admitted on a measured peak. A record
-/// without it (a guessed peak, or a kache from before it) counts as
-/// unmeasured.
-const MEASURED_SUFFIX: &str = "-m";
-
-/// Whether a compile admitted under `root` on a guessed peak still runs:
-/// its record is there and not stale.
-fn unmeasured_running(root: &Path, now: std::time::SystemTime) -> bool {
-    let Ok(entries) = fs::read_dir(admitted_dir(root)) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.ends_with(MEASURED_SUFFIX))
-            && entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .is_ok_and(|modified| {
-                    now.duration_since(modified).unwrap_or_default() < ADMISSION_STALE
-                })
-    })
-}
-
-/// The bytes compiles admitted under `root` are still expected to take that
-/// the available memory does not show yet: each record's expected peak,
-/// scaled down linearly over [`ADMISSION_RAMP`] of its age. Records past
-/// [`ADMISSION_STALE`] are removed. An unreadable directory counts nothing.
-fn pending_bytes(root: &Path, now: std::time::SystemTime) -> u64 {
-    let Ok(entries) = fs::read_dir(admitted_dir(root)) else {
-        return 0;
-    };
-    let ramp = ADMISSION_RAMP.as_millis();
-    let mut pending: u64 = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(expected) = name
-            .to_str()
-            .and_then(|name| name.split('-').next())
-            .and_then(|bytes| bytes.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        // A record from the future (a clock step) counts in full.
-        let age = now.duration_since(modified).unwrap_or_default();
-        if age >= ADMISSION_STALE {
-            let _ = fs::remove_file(entry.path());
-            continue;
-        }
-        let left = ramp.saturating_sub(age.as_millis());
-        let share = u128::from(expected) * left / ramp.max(1);
-        pending = pending.saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
-    }
-    pending
-}
-
 /// Whether a compile running somewhere holds a slot of this scheduler: a
 /// held slot that no test lease marks. Unknown counts as none, so the gate
 /// fails open.
@@ -536,53 +503,6 @@ fn others_compiling(root: &Path) -> bool {
         return false;
     };
     held > tests_held(root).min(held)
-}
-
-/// The memory gate for one compile: see [`pressure`]. Looked at again at
-/// most every [`GATE_POLL`] while it holds the compile back, since asking
-/// costs a directory read and a probe of every slot.
-struct MemoryGate<'a> {
-    root: &'a Path,
-    expected: u64,
-    /// Whether `expected` is the compile's measured peak.
-    measured: bool,
-    last: std::cell::Cell<Option<std::time::Instant>>,
-}
-
-impl<'a> MemoryGate<'a> {
-    fn new(root: &'a Path, expected: u64, measured: bool) -> Self {
-        Self {
-            root,
-            expected,
-            measured,
-            last: std::cell::Cell::new(None),
-        }
-    }
-
-    /// Whether the compile may take its slots now.
-    fn admits(&self) -> bool {
-        let now = std::time::Instant::now();
-        if let Some(last) = self.last.get()
-            && now.saturating_duration_since(last) < GATE_POLL
-        {
-            return false;
-        }
-        let admits = self.decide();
-        if !admits {
-            self.last.set(Some(now));
-        }
-        admits
-    }
-
-    fn decide(&self) -> bool {
-        let Some(reading) = pressure::memory_now() else {
-            return true;
-        };
-        let now = std::time::SystemTime::now();
-        let pending = pending_bytes(self.root, now);
-        let measured = self.measured && !unmeasured_running(self.root, now);
-        pressure::fits(reading, pending, self.expected, measured) || !others_compiling(self.root)
-    }
 }
 
 impl Drop for Permit {
@@ -627,19 +547,20 @@ impl MissGuard {
         self._permit.is_none() && self._flight.is_none()
     }
 
-    /// Record the waited-for compiler child's peak RSS under `crate_name`.
+    /// Record the waited-for compiler child's peak RSS for `unit`; `succeeded`
+    /// says whether it compiled to the end ([`write_peak`]).
     ///
     /// No-op when the scheduler did not admit this compile, on a platform
     /// with no child memory sample (neither Unix nor Windows), or when the
     /// child never ran.
-    pub fn record_compile_rss(&self, crate_name: &str) {
+    pub fn record_compile_rss<'a>(&self, unit: impl Into<Unit<'a>>, succeeded: bool) {
         let Some(dir) = self.weights_dir.as_ref() else {
             return;
         };
         let Some(rss) = peak_child_rss_bytes() else {
             return;
         };
-        let _ = write_weight(dir, crate_name, rss);
+        write_peak(dir, &unit.into(), rss, succeeded);
     }
 }
 
@@ -649,11 +570,11 @@ impl MissGuard {
 /// returns an empty guard. A failed flight still paces the uncoalesced compile.
 /// `lease` is the inherited
 /// [`TEST_LEASE_ENV`] marker, if any; see [`Scheduler::begin_miss`].
-pub fn begin_miss(
+pub fn begin_miss<'a>(
     cache_dir: &Path,
     enabled: bool,
     identity: &FlightIdentity,
-    crate_name: &str,
+    unit: impl Into<Unit<'a>>,
     is_link: bool,
     lease: Option<&Path>,
 ) -> BeginMiss {
@@ -672,7 +593,7 @@ pub fn begin_miss(
             return BeginMiss::Compile(MissGuard::empty());
         }
     };
-    scheduler.begin_miss(identity, crate_name, is_link, lease)
+    scheduler.begin_miss(identity, unit, is_link, lease)
 }
 
 /// A permit for a compile that runs before it has a key: the compile-first C
@@ -681,10 +602,10 @@ pub fn begin_miss(
 /// is what keeps builds that run their own jobs side by side (`make -j` next to
 /// `cargo -j`) from oversubscribing the machine, so a compile must not skip it
 /// just because its key comes later.
-pub fn begin_keyless_compile(
+pub fn begin_keyless_compile<'a>(
     cache_dir: &Path,
     enabled: bool,
-    crate_name: &str,
+    unit: impl Into<Unit<'a>>,
     is_link: bool,
     lease: Option<&Path>,
 ) -> MissGuard {
@@ -692,7 +613,7 @@ pub fn begin_keyless_compile(
         return MissGuard::empty();
     }
     match Scheduler::open(cache_dir) {
-        Ok(scheduler) => scheduler.keyless_compile(crate_name, is_link, lease),
+        Ok(scheduler) => scheduler.keyless_compile(unit, is_link, lease),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); compiling without a permit");
             record_decision(
@@ -702,6 +623,33 @@ pub fn begin_keyless_compile(
             );
             MissGuard::empty()
         }
+    }
+}
+
+/// Count a compile that runs whatever the pool and the memory say, an
+/// executable the cache leaves alone for one: it takes no permit and waits
+/// for nothing, but it takes memory the compiles that do wait must leave it.
+/// A test's `lease` covers it as it covers a compile that takes a permit.
+pub(crate) fn count_compile<'a>(
+    cache_dir: &Path,
+    enabled: bool,
+    unit: impl Into<Unit<'a>>,
+    is_link: bool,
+    lease: Option<&Path>,
+) -> MissGuard {
+    if !enabled {
+        return MissGuard::empty();
+    }
+    let Ok(scheduler) = Scheduler::open(cache_dir) else {
+        return MissGuard::empty();
+    };
+    let permit = (!lease_covers(lease, &scheduler.root))
+        .then(|| scheduler.count_only(&unit.into(), is_link))
+        .flatten();
+    MissGuard {
+        _permit: permit,
+        _flight: None,
+        weights_dir: Some(scheduler.weights_dir()),
     }
 }
 
@@ -728,10 +676,10 @@ pub(crate) enum TryCompile {
 /// pre-pass instead, which takes no permit, and a miss then waits in
 /// [`begin_miss`] as every keyed miss does. Never waits, never takes recovery
 /// capacity and never queues: a request queued ahead keeps its turn.
-pub(crate) fn try_keyless_compile(
+pub(crate) fn try_keyless_compile<'a>(
     cache_dir: &Path,
     enabled: bool,
-    crate_name: &str,
+    unit: impl Into<Unit<'a>>,
     is_link: bool,
     lease: Option<&Path>,
 ) -> TryCompile {
@@ -750,10 +698,11 @@ pub(crate) fn try_keyless_compile(
             return TryCompile::Admitted(MissGuard::empty());
         }
     };
+    let unit = unit.into();
     if lease_covers(lease, &scheduler.root) {
-        return TryCompile::Admitted(scheduler.keyless_compile(crate_name, is_link, lease));
+        return TryCompile::Admitted(scheduler.keyless_compile(unit, is_link, lease));
     }
-    match scheduler.try_compile_permit(crate_name, is_link) {
+    match scheduler.try_compile_permit(&unit, is_link) {
         Some(permit) => TryCompile::Admitted(MissGuard {
             _permit: Some(permit),
             _flight: None,
@@ -910,10 +859,10 @@ impl Scheduler {
     /// waited, a compile asks for no more slots than tests leave (see
     /// [`compile_need`]). The cost is that a nested build can run more
     /// compiles than its test holds slots.
-    fn begin_miss(
+    fn begin_miss<'a>(
         &self,
         identity: &FlightIdentity,
-        crate_name: &str,
+        unit: impl Into<Unit<'a>>,
         is_link: bool,
         lease: Option<&Path>,
     ) -> BeginMiss {
@@ -927,18 +876,21 @@ impl Scheduler {
                     );
                     None
                 } else {
-                    self.acquire_compile_permit(crate_name, is_link)
+                    self.acquire_compile_permit(unit, is_link)
                 };
                 BeginMiss::Compile(MissGuard::compiling(permit, flight, self.weights_dir()))
             }
             FlightJoin::Waited => BeginMiss::Recheck,
-            FlightJoin::FailOpen => {
-                BeginMiss::Compile(self.keyless_compile(crate_name, is_link, lease))
-            }
+            FlightJoin::FailOpen => BeginMiss::Compile(self.keyless_compile(unit, is_link, lease)),
         }
     }
 
-    fn keyless_compile(&self, crate_name: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
+    fn keyless_compile<'a>(
+        &self,
+        unit: impl Into<Unit<'a>>,
+        is_link: bool,
+        lease: Option<&Path>,
+    ) -> MissGuard {
         let permit = if lease_covers(lease, &self.root) {
             record_decision(
                 SchedulerPhase::Capacity,
@@ -947,7 +899,7 @@ impl Scheduler {
             );
             None
         } else {
-            self.acquire_compile_permit(crate_name, is_link)
+            self.acquire_compile_permit(unit, is_link)
         };
         MissGuard {
             _permit: permit,
@@ -1055,31 +1007,62 @@ impl Scheduler {
         joined
     }
 
-    fn weight_for(&self, crate_name: &str, is_link: bool) -> u32 {
-        match read_weight(&self.weights_dir(), crate_name) {
-            Some(rss) => weight_from_rss(rss, self.pool_size),
+    fn weight_for<'a>(&self, unit: impl Into<Unit<'a>>, is_link: bool) -> u32 {
+        match read_peak(&self.weights_dir(), &unit.into()) {
+            Some(peak) => weight_from_rss(peak.bytes, self.pool_size),
             None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
             None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
         }
     }
 
-    /// The peak memory a compile of `crate_name` is expected to take: its
-    /// last measured peak, else [`UNMEASURED_COMPILE_BYTES`] or, linking,
-    /// [`UNMEASURED_LINK_BYTES`].
-    fn expected_bytes(&self, crate_name: &str, is_link: bool) -> u64 {
-        match read_weight(&self.weights_dir(), crate_name) {
-            Some(rss) => rss,
+    /// The peak memory a compile of `unit` is expected to take: its last
+    /// measured peak ([`read_peak`]), else [`UNMEASURED_COMPILE_BYTES`] or,
+    /// linking, [`UNMEASURED_LINK_BYTES`].
+    fn expected_bytes<'a>(&self, unit: impl Into<Unit<'a>>, is_link: bool) -> u64 {
+        match read_peak(&self.weights_dir(), &unit.into()) {
+            Some(peak) => peak.bytes,
             None if is_link => UNMEASURED_LINK_BYTES,
             None => UNMEASURED_COMPILE_BYTES,
         }
     }
 
-    fn acquire_compile_permit(&self, crate_name: &str, is_link: bool) -> Option<Permit> {
-        self.acquire_permit_weighed(
-            self.weight_for(crate_name, is_link),
-            self.expected_bytes(crate_name, is_link),
-            read_weight(&self.weights_dir(), crate_name).is_some(),
-        )
+    fn is_measured(&self, unit: &Unit<'_>) -> bool {
+        read_peak(&self.weights_dir(), unit).is_some_and(|peak| peak.measured)
+    }
+
+    /// A permit for a compile of `unit`. One whose wait ran out compiles all
+    /// the same; its permit holds no slot and only counts its memory.
+    fn acquire_compile_permit<'a>(
+        &self,
+        unit: impl Into<Unit<'a>>,
+        is_link: bool,
+    ) -> Option<Permit> {
+        let unit = unit.into();
+        let acquired = self.acquire_permit_weighed(
+            self.weight_for(unit.clone(), is_link),
+            self.expected_bytes(unit.clone(), is_link),
+            self.is_measured(&unit),
+        );
+        match acquired {
+            Ok(permit) => Some(permit),
+            Err(SchedulerOutcome::TimeoutFallback) => self.count_only(&unit, is_link),
+            Err(_) => None,
+        }
+    }
+
+    /// A permit without slots, `None` when the memory policy is off.
+    fn count_only(&self, unit: &Unit<'_>, is_link: bool) -> Option<Permit> {
+        if !pressure::enabled() {
+            return None;
+        }
+        let expected = self.expected_bytes(unit.clone(), is_link);
+        let admission = Admission::record(&self.root, expected, self.is_measured(unit))?;
+        Some(Permit {
+            root: self.root.clone(),
+            _slots: Vec::new(),
+            _recovery: Vec::new(),
+            _admission: Some(admission),
+        })
     }
 
     /// The slots [`Self::acquire_compile_permit`] would take, when the pool
@@ -1087,11 +1070,11 @@ impl Scheduler {
     /// (a waiter keeps its turn), and the free slots meet the compile's need
     /// under the pressure ceiling. `None` otherwise, having waited for
     /// nothing but the queue's lock (at most [`TRY_QUEUE_WAIT`]).
-    fn try_compile_permit(&self, crate_name: &str, is_link: bool) -> Option<Permit> {
-        let measured = read_weight(&self.weights_dir(), crate_name).is_some();
-        let weight = self.weight_for(crate_name, is_link);
-        let expected = self.expected_bytes(crate_name, is_link);
-        let gate = MemoryGate::new(&self.root, expected, measured);
+    fn try_compile_permit(&self, unit: &Unit<'_>, is_link: bool) -> Option<Permit> {
+        let measured = self.is_measured(unit);
+        let weight = self.weight_for(unit.clone(), is_link);
+        let expected = self.expected_bytes(unit.clone(), is_link);
+        let mut gate = MemoryGate::at_once(&self.root, self.pool_size, expected, measured);
         if !gate.admits() {
             return None;
         }
@@ -1113,9 +1096,7 @@ impl Scheduler {
         let elapsed = request.finish(SchedulerOutcome::Admitted, started);
         crate::opcounts::record_permit_wait(elapsed);
         let mut permit = self.keep(slots, weight);
-        permit._admission = pressure::enabled()
-            .then(|| Admission::record(&self.root, expected, measured))
-            .flatten();
+        permit._admission = gate.take_admission();
         Some(permit)
     }
 
@@ -1128,7 +1109,7 @@ impl Scheduler {
     /// [`Self::acquire_permit_weighed`] a compile whose peak is guessed.
     #[cfg(test)]
     fn acquire_permit_expecting(&self, weight: u32, expected: u64) -> Option<Permit> {
-        self.acquire_permit_weighed(weight, expected, false)
+        self.acquire_permit_weighed(weight, expected, false).ok()
     }
 
     /// Take `weight` slots for a compile expected to peak at `expected`
@@ -1137,26 +1118,36 @@ impl Scheduler {
     /// allowance. The whole call is
     /// attributed to `permit_wait_ms`: an immediately free pool costs
     /// microseconds, a saturated one costs the wait.
-    fn acquire_permit_weighed(&self, weight: u32, expected: u64, measured: bool) -> Option<Permit> {
+    ///
+    /// Without a permit, the error says what became of the wait.
+    fn acquire_permit_weighed(
+        &self,
+        weight: u32,
+        expected: u64,
+        measured: bool,
+    ) -> Result<Permit, SchedulerOutcome> {
         let _trace = crate::phase_trace::phase("permit_wait");
         let started = std::time::Instant::now();
-        let gate = MemoryGate::new(&self.root, expected, measured);
         let wait = BudgetWait::capacity(self.wait_timeout);
         let mut bounded = self.clone();
         bounded.wait_timeout = wait.timeout;
         let request = Request::new(queue::Kind::Compile, false);
+        let mut gate =
+            MemoryGate::new(&self.root, self.pool_size, expected, measured, request.rank);
         let mut ticket = None;
         let slots = bounded.wait_for_request_gated(
             &request,
             |waited, saved_for_tests| self.observed_need(&request, weight, waited, saved_for_tests),
-            || gate.admits(),
+            Some(&mut gate),
             &mut ticket,
         );
         let recover = wait.scoped();
         drop(wait);
         let permit = match slots {
             Some(slots) => Some(self.keep(slots, weight)),
-            None if recover => self.acquire_recovery_permit(weight, &request, &gate, &mut ticket),
+            None if recover => {
+                self.acquire_recovery_permit(weight, &request, &mut gate, &mut ticket)
+            }
             None => None,
         };
         let outcome = match &permit {
@@ -1166,11 +1157,9 @@ impl Scheduler {
         };
         let elapsed = request.finish(outcome, started);
         crate::opcounts::record_permit_wait(elapsed);
-        let mut permit = permit?;
-        permit._admission = pressure::enabled()
-            .then(|| Admission::record(&self.root, expected, measured))
-            .flatten();
-        Some(permit)
+        let mut permit = permit.ok_or(outcome)?;
+        permit._admission = gate.take_admission();
+        Ok(permit)
     }
 
     /// After the ordinary wait allowance, one compiler can use recovery
@@ -1183,7 +1172,7 @@ impl Scheduler {
         &self,
         weight: u32,
         request: &Request,
-        gate: &MemoryGate<'_>,
+        gate: &mut MemoryGate<'_>,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Permit> {
         let wait = BudgetWait::start(WAIT_TIMEOUT);
@@ -1203,6 +1192,7 @@ impl Scheduler {
             match step {
                 Ok(Some(permit)) => return Some(permit),
                 Ok(None) => {
+                    gate.withdraw();
                     let remaining = wait.timeout.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
                         tracing::debug!(
@@ -1397,7 +1387,7 @@ impl Scheduler {
         need: impl Fn(bool, u32) -> u32,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Vec<(u32, StoreLock)>> {
-        self.wait_for_request_gated(request, need, || true, ticket)
+        self.wait_for_request_gated(request, need, None, ticket)
     }
 
     /// [`Self::wait_for_request`], taking slots only while `gate` admits.
@@ -1405,7 +1395,7 @@ impl Scheduler {
         &self,
         request: &Request,
         need: impl Fn(bool, u32) -> u32,
-        gate: impl Fn() -> bool,
+        mut gate: Option<&mut MemoryGate<'_>>,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Vec<(u32, StoreLock)>> {
         let start = std::time::Instant::now();
@@ -1418,14 +1408,16 @@ impl Scheduler {
             }
             // A closed memory gate takes no slots: it retries on the short
             // poll, as an empty scan does, until memory frees or time runs
-            // out. A ticket it holds is not refreshed meanwhile, so the
-            // queue skips it after [`queue::STALE_AFTER`] and it gets its
-            // place back when the gate opens.
+            // out, and keeps the compile's place among those that wait for
+            // memory ([`memory_line`]). A ticket for slots is not refreshed
+            // meanwhile, so the queue skips it after [`queue::STALE_AFTER`]
+            // and it gets its place back when the gate opens. A compile the
+            // gate admits that finds no slots does not count while it sleeps.
             // A need of zero would never be met.
             let slots_needed = |saved| need(waited, saved).max(1);
             let saved = request.saved_for_tests.get();
             let mut asking = 1;
-            let step = if gate() {
+            let step = if gate.as_deref_mut().is_none_or(MemoryGate::admits) {
                 asking = slots_needed(saved);
                 if let Some(notice) =
                     self.test_wait_notice(request.kind, start.elapsed(), asking, &mut noticed)
@@ -1462,6 +1454,9 @@ impl Scheduler {
                         WaitStep::Ready(slots) => return Some(slots),
                         WaitStep::Stop => return None,
                         WaitStep::Busy(_) => {
+                            if let Some(gate) = gate.as_deref_mut() {
+                                gate.withdraw();
+                            }
                             let remaining = self.wait_timeout.saturating_sub(start.elapsed());
                             let nap = permit_wait::saturated_slice().min(remaining);
                             #[cfg(test)]
@@ -1471,6 +1466,9 @@ impl Scheduler {
                     }
                 }
                 WaitStep::Busy(_) => {
+                    if let Some(gate) = gate.as_deref_mut() {
+                        gate.withdraw();
+                    }
                     let remaining = self.wait_timeout.saturating_sub(start.elapsed());
                     let nap = self.poll_interval.min(remaining);
                     #[cfg(test)]
@@ -5178,7 +5176,7 @@ mod tests {
             Command::new("true").status().unwrap().success(),
             "need a waited-for child so RUSAGE_CHILDREN is populated"
         );
-        guard.record_compile_rss("measured");
+        guard.record_compile_rss("measured", true);
         drop(guard);
         let rss = read_weight(&dir.path().join("scheduler").join("weights"), "measured")
             .expect("admitted compile must persist a peak RSS sample");
@@ -5495,9 +5493,15 @@ mod tests {
         write_weight(&scheduler.weights_dir(), "mid", 3 * GIB).unwrap();
         // 16 GiB, 10 available: 10 - 0.5 - 6 = 3.5 GiB left, under the full
         // reserve (4 GiB), over the measured one (1 GiB).
+        // One that is not admitted compiles without a slot at the end of its
+        // wait.
+        let admitted = |unit: &str| {
+            let permit = scheduler.acquire_compile_permit(unit, false).unwrap();
+            !permit._slots.is_empty()
+        };
         let both_measured = |memory: PinnedMemory, then: &str| {
             let small = scheduler.acquire_compile_permit("small", false).unwrap();
-            let admitted = scheduler.acquire_compile_permit(then, false).is_some();
+            let admitted = admitted(then);
             drop(memory);
             drop(small);
             admitted
@@ -5511,9 +5515,11 @@ mod tests {
         // first: 2 + 4 - 0.5 - 3 = 2.5 GiB left with the cache counted.
         assert!(both_measured(PinnedMemory::in_cgroup(2, 8, 4), "mid"));
         let _memory = PinnedMemory::in_cgroup(2, 8, 4);
-        let guessed = scheduler.acquire_compile_permit("never-built", false).unwrap();
+        let guessed = scheduler
+            .acquire_compile_permit("never-built", false)
+            .unwrap();
         assert!(
-            scheduler.acquire_compile_permit("mid", false).is_none(),
+            !admitted("mid"),
             "a compile running on a guessed peak keeps the full reserve"
         );
         drop(guessed);
@@ -5535,7 +5541,9 @@ mod tests {
         let third = scheduler.acquire_permit_expecting(1, 3 * GIB / 2).unwrap();
         drop((first, third));
         assert_eq!(
-            fs::read_dir(admitted_dir(&scheduler.root)).unwrap().count(),
+            fs::read_dir(admission::admitted_dir(&scheduler.root))
+                .unwrap()
+                .count(),
             0,
             "a finished compile's record goes"
         );
@@ -5558,30 +5566,6 @@ mod tests {
     }
 
     #[test]
-    fn admissions_count_less_as_they_age_and_stale_ones_go() {
-        let dir = temp_cache();
-        let root = scheduler_root(dir.path());
-        let admitted = admitted_dir(&root);
-        fs::create_dir_all(&admitted).unwrap();
-        let now = std::time::SystemTime::now();
-        let aged = |name: &str, age: Duration| {
-            let path = admitted.join(name);
-            fs::write(&path, b"").unwrap();
-            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_modified(now - age).unwrap();
-        };
-        aged("1000-1-0", Duration::ZERO);
-        aged("1000-1-1", ADMISSION_RAMP / 2);
-        aged("1000-1-2", ADMISSION_RAMP);
-        aged("1000-1-3", ADMISSION_STALE);
-        aged("junk", Duration::ZERO);
-        assert_eq!(pending_bytes(&root, now), 1500);
-        assert!(!admitted.join("1000-1-3").exists(), "a stale record goes");
-        assert!(admitted.join("1000-1-2").exists());
-        assert_eq!(pending_bytes(&dir.path().join("missing"), now), 0);
-    }
-
-    #[test]
     fn the_memory_gate_is_off_with_the_pressure_switch() {
         let _guard = crate::test_support::process_state_test_lock();
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -5593,7 +5577,7 @@ mod tests {
         let second = scheduler.acquire_permit_expecting(1, GIB);
         assert!(second.is_some(), "off: the pool alone decides");
         assert!(
-            !admitted_dir(&scheduler.root).exists(),
+            !admission::admitted_dir(&scheduler.root).exists(),
             "and nothing is recorded"
         );
         drop((first, second));

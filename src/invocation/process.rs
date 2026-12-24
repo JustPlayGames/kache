@@ -549,6 +549,7 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let pid = child.id();
+    crate::scheduler::note_child(pid);
     let running = Arc::new(Mutex::new(Running {
         child,
         controlled,

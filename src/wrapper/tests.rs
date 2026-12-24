@@ -7600,9 +7600,10 @@ done
         )
         .unwrap()
     };
-    let weights = crate::scheduler::scheduler_root(&config.cache_dir).join("weights");
-    let recorded_weights = || {
-        std::fs::read_dir(&weights)
+    // A slot's file stays when its lock goes.
+    let slots = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
+    let slots_taken = || {
+        std::fs::read_dir(&slots)
             .map(|entries| entries.count())
             .unwrap_or(0)
     };
@@ -7620,16 +7621,16 @@ done
     };
 
     assert_eq!(compile(unit.try_immediate().unwrap()), 0);
-    assert_eq!(recorded_weights(), 0, "the immediate lane took a slot");
+    assert_eq!(slots_taken(), 0, "the immediate lane took a slot");
 
     assert!(unit.observe_build(&key("first"), &fields("source-a")));
     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
     assert_eq!(compile(seed), 0);
-    assert_eq!(recorded_weights(), 1, "the seed took no slot");
+    assert_ne!(slots_taken(), 0, "the seed took no slot");
 
-    std::fs::remove_dir_all(&weights).unwrap();
+    std::fs::remove_dir_all(&slots).unwrap();
     assert_eq!(compile(unit.try_active().unwrap()), 0);
-    assert_eq!(recorded_weights(), 0, "the active lane took a slot");
+    assert_eq!(slots_taken(), 0, "the active lane took a slot");
 }
 
 #[test]

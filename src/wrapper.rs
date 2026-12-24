@@ -21,7 +21,7 @@ use crate::incremental_policy::{AdaptiveUnit, CompileOutcome, Lease, compile_out
 use crate::key_env::KeyEnv;
 use crate::link;
 use crate::maintenance::unix_now_secs;
-use crate::scheduler::{self, FlightIdentity, MissGuard};
+use crate::scheduler::{self, FlightIdentity, MissGuard, Unit};
 use crate::store::{BuildClaim, EntryMeta, KeyLock, Store, StorePutResult};
 
 mod remote;
@@ -1607,12 +1607,12 @@ fn stored_at_dep_info(
     }
 }
 
-fn admit_scheduler_miss(
+fn admit_scheduler_miss<'a>(
     config: &Config,
     store: &Store,
     cache_key: &str,
     identity: FlightIdentity,
-    crate_name: &str,
+    unit: impl Into<Unit<'a>>,
     is_link: bool,
     entry_ok: impl Fn(&EntryMeta) -> bool,
 ) -> (MissGuard, Option<EntryMeta>) {
@@ -1620,12 +1620,13 @@ fn admit_scheduler_miss(
         return (MissGuard::empty(), None);
     }
     let identity = identity.with_key(cache_key);
+    let unit = unit.into();
     loop {
         match scheduler::begin_miss(
             &config.cache_dir,
             true,
             &identity,
-            crate_name,
+            unit.clone(),
             is_link,
             config.test_lease.as_deref(),
         ) {
@@ -2979,7 +2980,7 @@ fn run_cc_with_store(
                     );
                 }
             };
-            miss_guard.record_compile_rss(crate_name);
+            miss_guard.record_compile_rss(crate_name, result.exit_code == 0);
             let compile_time_ms = compile_start.elapsed().as_millis() as u64;
             replay_diagnostics(
                 &result.stdout,
@@ -5017,7 +5018,7 @@ fn run_parsed_rustc(
         match scheduler::try_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            Unit::new(crate_name, args.compile_kind()),
             args.invokes_linker(),
             config.test_lease.as_deref(),
         ) {
@@ -5534,7 +5535,7 @@ fn run_parsed_rustc(
             &store,
             &cache_key,
             FlightIdentity::rustc(crate_name, &args.crate_types, args.emits_link()),
-            crate_name,
+            Unit::new(crate_name, args.compile_kind()),
             args.invokes_linker(),
             cache_entry_has_files,
         ),
@@ -5654,7 +5655,10 @@ fn run_parsed_rustc(
             }
         },
     };
-    miss_guard.record_compile_rss(crate_name);
+    miss_guard.record_compile_rss(
+        Unit::new(crate_name, args.compile_kind()),
+        result.exit_code == 0,
+    );
     let compile_time_ms =
         precompiled_time.unwrap_or_else(|| compile_start.elapsed().as_millis() as u64);
 
@@ -7810,7 +7814,7 @@ fn adaptive_compile_before_key(
     let permit = scheduler::begin_keyless_compile(
         &ctx.config.cache_dir,
         ctx.config.scheduler,
-        ctx.crate_name,
+        Unit::new(ctx.crate_name, ctx.args.compile_kind()),
         ctx.args.invokes_linker(),
         ctx.config.test_lease.as_deref(),
     );
@@ -7923,8 +7927,13 @@ fn adaptive_compile_before_key(
         // Qualify only the final attempt, after any bootstrap retry.
         let _ = lease.qualify_deferred_seed(cache_key, fields);
     }
-    if hit_closure.is_none() && executed.is_ok() {
-        permit.record_compile_rss(ctx.crate_name);
+    if hit_closure.is_none()
+        && let Ok(result) = &executed
+    {
+        permit.record_compile_rss(
+            Unit::new(ctx.crate_name, ctx.args.compile_kind()),
+            result.exit_code == 0,
+        );
     }
     drop(permit);
     if let Some((dep_info, tree)) = hit_closure {
@@ -8049,7 +8058,7 @@ fn compile_before_key(
                 scheduler::begin_keyless_compile(
                     &config.cache_dir,
                     config.scheduler,
-                    crate_name,
+                    Unit::new(crate_name, args.compile_kind()),
                     args.invokes_linker(),
                     config.test_lease.as_deref(),
                 )
@@ -8106,7 +8115,10 @@ fn compile_before_key(
     if hit_closure.is_none()
         && let Some(guard) = &miss_guard
     {
-        guard.record_compile_rss(crate_name);
+        guard.record_compile_rss(
+            Unit::new(crate_name, args.compile_kind()),
+            executed.as_ref().is_ok_and(|result| result.exit_code == 0),
+        );
     }
     // A predicted key's flight stays held until the entry is stored; a
     // keyless slot is given back now.
@@ -8297,7 +8309,7 @@ fn stored_or_peer_compiled(
         *miss_guard = Some(scheduler::begin_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            Unit::new(crate_name, args.compile_kind()),
             args.invokes_linker(),
             config.test_lease.as_deref(),
         ));
@@ -10503,15 +10515,18 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     let starts_without_graph = lease.needs_worktree_donor();
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(config, args, &mut lease);
-    let permit = adaptive_lane_takes_permit(kind, starts_without_graph).then(|| {
-        scheduler::begin_keyless_compile(
-            &config.cache_dir,
-            config.scheduler,
-            crate_name,
-            args.invokes_linker(),
-            config.test_lease.as_deref(),
-        )
-    });
+    let admit = if adaptive_lane_takes_permit(kind, starts_without_graph) {
+        scheduler::begin_keyless_compile
+    } else {
+        scheduler::count_compile
+    };
+    let permit = admit(
+        &config.cache_dir,
+        config.scheduler,
+        Unit::new(crate_name, args.compile_kind()),
+        args.invokes_linker(),
+        config.test_lease.as_deref(),
+    );
     claim_private_outputs(args);
     let compile_start = std::time::Instant::now();
     let mut compiler = RustcCompiler::new_for(args.invocation_env())
@@ -10588,8 +10603,11 @@ fn adaptive_incremental_with_event<R: Into<String>>(
             native.execute_preserving_incremental(args, &compiler_args)
         };
     }
-    if let (Some(permit), Ok(_)) = (&permit, &compile) {
-        permit.record_compile_rss(crate_name);
+    if let Ok(result) = &compile {
+        permit.record_compile_rss(
+            Unit::new(crate_name, args.compile_kind()),
+            result.exit_code == 0,
+        );
     }
     drop(permit);
     let result = match compile {
@@ -10842,23 +10860,29 @@ fn passthrough_with_event<R: Into<String>>(
         return Ok(exit_code);
     }
     let reason = reason.into();
-    let permit = (reason == "native runtime warmup").then(|| {
-        scheduler::begin_keyless_compile(
-            &config.cache_dir,
-            config.scheduler,
-            crate_name,
-            args.invokes_linker(),
-            config.test_lease.as_deref(),
-        )
-    });
+    // A warmup takes a permit, as the compile it stands for would. Any other
+    // compile starts at once, and only counts.
+    let admit = if reason == "native runtime warmup" {
+        scheduler::begin_keyless_compile
+    } else {
+        scheduler::count_compile
+    };
+    let permit = admit(
+        &config.cache_dir,
+        config.scheduler,
+        Unit::new(crate_name, args.compile_kind()),
+        args.invokes_linker(),
+        config.test_lease.as_deref(),
+    );
     let output = passthrough(
         args,
         config.fallback.as_deref(),
         config.preserve_incremental,
     )?;
-    if let Some(permit) = &permit {
-        permit.record_compile_rss(crate_name);
-    }
+    permit.record_compile_rss(
+        Unit::new(crate_name, args.compile_kind()),
+        output.exit_code == 0,
+    );
     drop(permit);
     let elapsed = start.elapsed().as_millis() as u64;
     after_rustc_exit(output.exit_code, rustc_output_in(&reason), config, args);
@@ -10965,7 +10989,12 @@ fn cc_compile_before_key(
     );
     let compile_start = std::time::Instant::now();
     let compiled = compiler.execute_capturing_inputs(parsed, file_hasher);
-    miss_guard.record_compile_rss(crate_name);
+    miss_guard.record_compile_rss(
+        crate_name,
+        compiled
+            .as_ref()
+            .is_ok_and(|(result, _)| result.exit_code == 0),
+    );
     drop(miss_guard);
     let (result, inputs) = match compiled {
         Ok(pair) => pair,

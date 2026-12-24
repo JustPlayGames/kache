@@ -1184,6 +1184,29 @@ impl RustcArgs {
         self.emit.is_empty() || self.emit.iter().any(|kind| kind == "link")
     }
 
+    /// What tells this compile's peak memory from another compile's of the same
+    /// crate: the tool, the crate type or `--test`, whether it generates code,
+    /// and how far it optimizes. The scheduler keeps one peak for each.
+    pub fn compile_kind(&self) -> String {
+        let tool = if crate::compiler::is_clippy_driver(&self.rustc.to_string_lossy()) {
+            "clippy"
+        } else {
+            "rustc"
+        };
+        let target = if self.is_test {
+            "test".to_owned()
+        } else {
+            self.crate_types.join(",")
+        };
+        let output = if self.emits_link() {
+            "link"
+        } else {
+            "metadata"
+        };
+        let level = self.get_codegen_opt("opt-level").unwrap_or("0");
+        format!("{tool} {target} {output} {level}")
+    }
+
     /// Whether this invocation runs the system linker: it emits `link` for a
     /// crate type the linker produces. An rlib's `link` output is an archive
     /// rustc writes itself, and Cargo asks for it on every library, so an
@@ -2344,6 +2367,27 @@ mod tests {
         assert!(!rlib(&["--crate-type", "staticlib", link]));
         assert!(!rlib(&["--crate-type", "bin", link]));
         assert!(!rlib(&[link]), "no crate type is a bin");
+    }
+
+    #[test]
+    fn compile_kind_tells_a_crates_compiles_apart() {
+        let kind = |tool: &str, extra: &[&str]| {
+            let mut argv = vec![tool, "--crate-name", "foo", "src/lib.rs"];
+            argv.extend_from_slice(extra);
+            let argv: Vec<_> = argv.iter().map(|arg| arg.to_string()).collect();
+            RustcArgs::parse(&argv).unwrap().compile_kind()
+        };
+        let library = ["--crate-type", "lib", "--emit=dep-info,metadata,link"];
+        let check = ["--crate-type", "lib", "--emit=dep-info,metadata"];
+        let tests = ["--test", "--emit=dep-info,link"];
+        assert_eq!(kind("rustc", &library), "rustc lib link 0");
+        assert_eq!(kind("rustc", &check), "rustc lib metadata 0");
+        assert_eq!(kind("clippy-driver", &check), "clippy lib metadata 0");
+        assert_eq!(kind("rustc", &tests), "rustc test link 0");
+        assert_eq!(
+            kind("rustc", &["--test", "--emit=link", "-C", "opt-level=3"]),
+            "rustc test link 3"
+        );
     }
 
     #[test]
